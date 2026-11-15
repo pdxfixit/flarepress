@@ -51,7 +51,7 @@ conf() { [ -f "$DIR/site.conf" ] && sed -n "s/^$1=//p" "$DIR/site.conf" | tail -
 # An app site needs site.conf, and a mistyped key or value is an error, not a
 # silent default (rollback=revrt once meant redeploy, the mode revert refuses).
 conf_check() {
-  [ -f "$DIR/site.conf" ] || die "no $DIR/site.conf: $DOMAIN is not an app site (see AGENTS.md, App sites)"
+  [ -f "$DIR/site.conf" ] || die "no $DIR/site.conf: $DOMAIN is not an app site (see docs/agents/sites.md, App sites)"
   local line k bad=""
   while IFS= read -r line || [ -n "$line" ]; do
     # Blank lines and # comments (indented or not) are fine.

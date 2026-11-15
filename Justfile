@@ -171,7 +171,7 @@ secret site name *flags:
     cd "{{here}}" && exec "{{tools}}/wrangler.sh" "$1" secret put "$2" "${@:3}"
 
 # ---- App sites (a folder with site.conf): the shared deploy steps.
-# ---- All read-only except `rollback --yes`. See AGENTS.md, App sites.
+# ---- All read-only except `rollback --yes`. See docs/agents/sites.md, App sites.
 
 # 🔎 Pre-flight for an app site: on main, committed, pushed, files present (--from DIR: the caller's checkout)
 [positional-arguments]

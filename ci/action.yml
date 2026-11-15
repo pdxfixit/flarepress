@@ -1,4 +1,4 @@
-# Report a job to the telemetry events wire, and push a failure to a phone (tools/ci_report.py; AGENTS.md "CI report").
+# Report a job to the telemetry events wire, and push a failure to a phone (tools/ci_report.py; docs/agents/ci-report.md).
 # The job's last step, in every job of every workflow:
 #
 #   - name: Report

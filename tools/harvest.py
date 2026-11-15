@@ -197,7 +197,7 @@ def token_for(service):
         tok = ''
     if not tok:
         raise ApiError('no token in Keychain service %s: security add-generic-password -s %s -a cloudflare -w <TOKEN>'
-                       ' (a read-only token; see AGENTS.md, Telemetry harvest), or set HARVEST_TOKEN' % (service, service))
+                       ' (a read-only token; see docs/agents/harvest.md), or set HARVEST_TOKEN' % (service, service))
     return tok
 
 

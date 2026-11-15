@@ -132,8 +132,8 @@ after=just live                   # named in the last line, for once the deploy 
 
 ## Reference
 
-[AGENTS.md](AGENTS.md) is the full reference: every recipe, every `site.conf` and `harvest.conf`
-key, rollback, the telemetry harvest and its token, telemetry events, and the rules for working on this repo.
+[AGENTS.md](AGENTS.md) holds the rules for working on this repo and indexes the full reference in [docs/agents/](docs/agents/README.md): every recipe, every `site.conf` and `harvest.conf`
+key, rollback, the telemetry harvest and its token, and telemetry events.
 
 ## Development
 

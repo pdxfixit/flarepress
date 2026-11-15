@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The telemetry runner's job for an app's event batches in R2 (the shared wire format, AGENTS.md "Telemetry events").
+"""The telemetry runner's job for an app's event batches in R2 (the shared wire format, docs/agents/events.md).
 
     events_job.py pull --app APP --bucket BUCKET [--events FILE]
     events_job.py ack --bucket BUCKET

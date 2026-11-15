@@ -4,7 +4,7 @@
     ci_report.py
 
 Run as a job's last step (`if: always()`). It sends one `ci.run` record in the standard's shape (the telemetry repo's
-docs/standard.md §3) to CI_ENDPOINT, the flarepress events wire with a key (AGENTS.md "Telemetry events"), and, when
+docs/standard.md §3) to CI_ENDPOINT, the flarepress events wire with a key (docs/agents/events.md), and, when
 the job failed and NTFY_TOPIC is set, one message to that ntfy topic. It never fails the job: every problem is a
 warning and the exit is 0. With neither CI_EVENTS_KEY nor NTFY_TOPIC (a fork's pull request has no secrets) it says
 so and sends nothing.
