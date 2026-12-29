@@ -101,17 +101,32 @@ ack = ["python3", "tools/events_job.py", "ack", "--bucket", "example-app-events"
 secrets = { R2_ACCESS_KEY_ID = "...", R2_SECRET_ACCESS_KEY = "...", R2_ACCOUNT_ID = "..." }
 d1 = ["daily_events", "daily_players"]
 [jobs.example-events.ids]
+events = { columns = ["player"], time = "at", unit = "ms" }
 day_players = { columns = ["player"], time = "day", unit = "iso", drop = true }
 ```
 
 `pull` lists `v1/`, reads at most 1000 objects a run, and checks each line: exactly the twelve columns, the right
 types, `app` equal to `--app`, `platform` equal to the app's in `events.toml`. It writes this run's new events to
-`$TELEMETRY_OUT/events.sqlite3` (table `events`, key `app, session, seq`), adds counts to `daily_events` (keyed by
+`$TELEMETRY_OUT/events.sqlite3` (table `events`, key `app, session, seq`, plus `received`, the UTC day the upload
+arrived), adds counts to `daily_events` (keyed by
 day, app, platform, form, version, event, and `key`: a sorted JSON object of the event's `summary` keys from
 `events.toml`, null when absent), adds to `day_players` and recounts `daily_players`, all in `data.sqlite3`,
 keeps each object under `raw/` and writes `manifest.json`. `event_batches` in `data.sqlite3` has one row per
-object, so a batch id is counted once, however many times or days it arrived. An object with a bad line keeps
-its good lines, goes under `raw/rejected/` and stays in the bucket for good. An event or details key that
+object, so a batch id is counted once, however many times or days it arrived. An event or details key that
 `events.toml` lacks is stored, counted and named in the output. `ack` deletes exactly the manifest's `delete`
 keys. Exit 0, 75 when R2 does not answer, 1 on any other failure. `--events` defaults to
 `../telemetry/events.toml` beside this repo. The R2 token: Object Read & Write, that bucket only.
+
+**A rejected object goes after 30 days** (the owner, 2026-12-29). An object with a bad line, a batch id that came
+with other bytes, or a name the Worker never writes is rejected. An upload's good lines are stored all the same. Its
+bytes are copied once under `raw/rejected/` (a strange name under `raw/rejected/unnamed/`), which the runner deletes
+after the job's `keep_raw_days`. The object stays in the bucket for 30 days from the day it arrived: the day in its
+name, else the bucket's last-modified date. Every run names it (`⚠️  left …`). The run that finds it 30 days old reads
+it once more, copies it again only when its hash is not the recorded one, names it (`🗑️  rejected and past 30 days
+…`) and lists it for `ack`. `ack` takes a name the Worker never writes only when it is listed that way.
+
+**A device's clock can be ahead** (the owner, 2026-12-29: the year counts from the day the data arrived if the
+device's date is later). `events.at` and `daily_events.day` keep the device's date. `day_players`, and so
+`daily_players`, file the player under the arrival day when the device's date is later, and `events.received` gives
+that day to the runner's one-year rule for ids. Name both tables in the job's `ids`:
+`events = { columns = ["player"], time = "at", unit = "ms" }` besides `day_players`.
