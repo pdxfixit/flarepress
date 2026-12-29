@@ -461,8 +461,13 @@ class JobTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.manifest()['left']), 2)
         self.assertIn('the listing said', self.manifest()['left'][0]['reason'])
-        self.assertEqual((self.kept(), self.query('SELECT COUNT(*) FROM event_batches')), ([], [(0,)]),
-                         'the next run reads it again')
+        self.assertEqual((self.kept(), self.query('SELECT COUNT(*) FROM event_batches')), ([], [(2,)]),
+                         'recorded, so it takes no new object\'s place')
+        self.seed_next_run()
+        code, out = self.run_job('pull')
+        self.assertEqual((code, self.manifest()['left'], len(self.manifest()['delete'])), (0, [], 2), out)
+        self.assertEqual(self.query('SELECT DISTINCT status FROM event_batches'), [('stored',)], 'read again, and stored')
+        self.assertEqual(self.query('SELECT COUNT(*) FROM events', 'events.sqlite3'), [(5,)])
 
     def test_events_and_keys_the_list_lacks_are_stored_and_named(self):
         FakeR2.objects[okey(B3)] = body(record(0, 'isopix.secret_tool', session='s-9'),
@@ -535,6 +540,77 @@ class JobTest(unittest.TestCase):
             job.MAX_OBJECTS = old
         self.assertEqual(code, 0)
         self.assertEqual(len(self.manifest()['delete']), 1)
+
+    def test_rejected_objects_never_take_a_new_ones_place(self):
+        """A run once read the bucket's first 1000 names: that many rejected ones hid every later upload for 30 days."""
+        bad = [okey(b) for b in (B1, B2, B3)]
+        FakeR2.objects = {k: b'junk\n' for k in bad}
+        with mock.patch.object(job, 'MAX_OBJECTS', 3):
+            self.assertEqual(len(self.left_and_gone((10, 18))[0]), 3)
+        new = okey(B4, '2026-10-19')
+        FakeR2.objects[new] = body(record(0))
+        FakeR2.calls = []
+        with mock.patch.object(job, 'MAX_OBJECTS', 1):
+            left, _, _ = self.left_and_gone((10, 19))
+        self.assertEqual([k for _, k in FakeR2.calls if k != 'list'], [new], 'only the new one is read')
+        self.assertEqual((sorted(left), [o['key'] for o in self.manifest()['delete']]), (bad, [new]))
+        # Their last looks have an allowance of their own: a new object is read all the same, and none goes unread.
+        later = okey(B4[:-1] + '9', '2026-11-14')
+        FakeR2.objects[later] = body(record(1))
+        FakeR2.calls = []
+        with mock.patch.object(job, 'MAX_OBJECTS', 1):
+            left, gone, _ = self.left_and_gone((11, 14))
+        self.assertEqual([k for _, k in FakeR2.calls if k != 'list'], [later, bad[0]])
+        self.assertEqual((sorted(left), list(gone)), (bad[1:], bad[:1]))
+
+    def test_objects_that_download_short_never_take_a_new_ones_place(self):
+        short = [okey(b) for b in (B1, B2)]
+        new = okey(B3, '2026-10-19')
+
+        class Short(FakeR2):
+            def listing(self, query):
+                xml = super().listing(query).decode()
+                for k in short:
+                    xml = xml.replace('<Key>%s</Key><Size>' % k, '<Key>%s</Key><Size>9' % k)
+                return xml.encode()
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Short)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(self, 'endpoint', 'http://127.0.0.1:%d' % server.server_address[1]):
+            self.assertEqual(sorted(self.left_and_gone((10, 18))[0]), short)
+            FakeR2.objects[new] = body(record(9))
+            FakeR2.calls = []
+            with mock.patch.object(job, 'MAX_OBJECTS', 1):
+                left, _, _ = self.left_and_gone((10, 19))
+            self.assertEqual([k for _, k in FakeR2.calls if k != 'list'], [new, short[0]], 'the new one first')
+            self.assertEqual(sorted(left), short)
+            left, gone, _ = self.left_and_gone((11, 14))
+        self.assertEqual((left, sorted(gone), self.kept()), ({}, short, short), 'copied, and gone after 30 days')
+
+    def test_the_listing_is_bounded_and_says_so(self):
+        for n in range(5):
+            FakeR2.objects['v1/stray-%d' % n] = b'x'
+        with mock.patch.object(job, 'MAX_PAGES', 2):
+            code, out = self.run_job('pull')
+        self.assertEqual((code, FakeR2.calls.count(('GET', 'list'))), (0, 2), out)
+        self.assertIn('stopped listing at 4 names', out)
+
+    def test_numbers_in_details_never_stop_a_run_or_a_later_step(self):
+        """No column holds a details number: it stays JSON text, which JSON readers and SQL both take."""
+        big = {'control': 2 ** 64, 'layout': -10 ** 4000, 'input': [2 ** 63, 1.5]}
+        lines = body(record(0, **big)) + body(record(1, control='x')).replace(b'"x"', b'NaN')
+        lines += body(record(2, control='x')).replace(b'"x"', b'1e999')
+        lines += body(record(3, control='x')).replace(b'"x"', b'9' * 5000)
+        FakeR2.objects = {okey(B3): lines}
+        left, _, _ = self.left_and_gone((10, 18))
+        self.assertIn('line 2: a number that cannot be stored; line 3: a number that cannot be stored', left[okey(B3)])
+        (details,), = self.query('SELECT details FROM events WHERE seq = 0', 'events.sqlite3')
+        self.assertEqual(json.loads(details), big)
+        self.assertEqual(self.query("SELECT json_extract(details, '$.control') FROM events WHERE seq = 0", 'events.sqlite3'),
+                         [(2.0 ** 64,)])
+        self.assertEqual(self.query("SELECT json_extract(key, '$.control') FROM daily_events ORDER BY LENGTH(key) DESC LIMIT 1"),
+                         [(2.0 ** 64,)], 'the stats page reads its keys this way')
 
     def test_unreachable_exits_75(self):
         s = socket.socket()

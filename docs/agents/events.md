@@ -105,7 +105,7 @@ events = { columns = ["player"], time = "at", unit = "ms" }
 day_players = { columns = ["player"], time = "day", unit = "iso", drop = true }
 ```
 
-`pull` lists `v1/`, reads at most 1000 objects a run, and checks each line: exactly the twelve columns, the right
+`pull` lists `v1/` (at most 100,000 names), reads at most 1000 new objects a run, and checks each line: exactly the twelve columns, the right
 types, `app` equal to `--app`, `platform` equal to the app's in `events.toml`. It writes this run's new events to
 `$TELEMETRY_OUT/events.sqlite3` (table `events`, key `app, session, seq`, plus `received`, the UTC day the upload
 arrived), adds counts to `daily_events` (keyed by
@@ -124,6 +124,11 @@ after the job's `keep_raw_days`. The object stays in the bucket for 30 days from
 name, else the bucket's last-modified date. Every run names it (`⚠️  left …`). The run that finds it 30 days old reads
 it once more, copies it again only when its hash is not the recorded one, names it (`🗑️  rejected and past 30 days
 …`) and lists it for `ack`. `ack` takes a name the Worker never writes only when it is listed that way.
+Waiting objects never take a new one's place in the 1000: new objects are read first, then up to 1000 known ones, the
+ones past 30 days before the rest. A known one is a rejected object's last look, or a download that was not the
+listed size (`status` `short` in `event_batches`), which is tried again until it reads whole or is 30 days old. A line
+with a number JSON cannot hold (`NaN`, or one too big for a float such as `1e999`) is a bad line; an integer of any size
+stays as text in `details`.
 
 **A device's clock can be ahead** (the owner, 2026-12-29: the year counts from the day the data arrived if the
 device's date is later). `events.at` and `daily_events.day` keep the device's date. `day_players`, and so

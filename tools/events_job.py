@@ -6,7 +6,7 @@
 
 The runner (pdxfixit/telemetry, README "The job contract") runs it from this repo's root in a fresh container:
 
-  pull  lists v1/ in the bucket, downloads each object not stored yet (at most MAX_OBJECTS a run; the rest wait for
+  pull  lists v1/ in the bucket, downloads each object not read before (at most MAX_OBJECTS a run; the rest wait for
         the next run), checks every line against the standard's record (§3 of the telemetry repo's docs/standard.md),
         and writes:
           $TELEMETRY_OUT/events.sqlite3   table `events`: this run's new events, key (app, session, seq), each with
@@ -31,6 +31,8 @@ runner deletes those after the job's keep_raw_days), and it stays in the bucket,
 KEEP_REJECTED_DAYS after it arrived. Then it is read once more, named again, and listed under "delete". A batch id
 that came with other bytes, and an object not named as the Worker names it, are rejected whole and go the same way.
 The arrival day is the one in the object's name, else the bucket's last-modified date.
+An object already read never takes a new one's place: a run lists every name (up to MAX_PAGES pages), reads up to
+MAX_OBJECTS new ones, and only then up to MAX_OBJECTS it knows (a rejected one's last look, a short download again).
 
 Devices with a wrong clock. An event keeps the time its device gave it. Its player is filed in `day_players` under the
 arrival day when the device's date is later, so the runner's one-year rule for ids (and `daily_players`) never waits
@@ -65,7 +67,10 @@ import xml.etree.ElementTree as ET
 PREFIX = 'v1/'
 UNREACHABLE = 75
 KEEP_REJECTED_DAYS = 30   # a rejected object leaves the bucket this many days after it arrived
-MAX_OBJECTS = 1000   # per run, so one run's work and the runner's writes stay bounded
+MAX_OBJECTS = 1000   # new objects read per run, and known ones read again: one run's work stays bounded
+# Pages of 1000 names listed per run. A daily run reads at most 1000 new objects, so at most about 30 pages of rejected
+# ones can wait out their KEEP_REJECTED_DAYS: the listing gets past them to the new ones.
+MAX_PAGES = 100
 S3 = '{http://s3.amazonaws.com/doc/2006-03-01/}'
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 # the Worker's object name: v1/<UTC day>/<batch>.jsonl (events/events-worker.js objectKey)
@@ -137,9 +142,9 @@ CREATE TABLE IF NOT EXISTS event_batches (
     good     INTEGER NOT NULL,   -- lines that passed the check
     added    INTEGER NOT NULL,   -- events stored and counted from it
     bad      INTEGER NOT NULL,
-    status   TEXT NOT NULL,      -- stored, duplicate or rejected
+    status   TEXT NOT NULL,      -- stored, duplicate, rejected, or short (not the listed size: it is read again)
     reason   TEXT,
-    pulled   TEXT NOT NULL       -- when this job first read it, UTC
+    pulled   TEXT NOT NULL       -- when this job read it, UTC
 );
 """
 
@@ -385,9 +390,11 @@ def check(record, app, platform=None):
     if bad:
         return 'bad %s' % ', '.join(bad)
     try:
-        json.dumps(record, ensure_ascii=False).encode('utf-8')
+        json.dumps(record, ensure_ascii=False, allow_nan=False).encode('utf-8')
     except (UnicodeEncodeError, RecursionError):   # half a surrogate pair is JSON, but no database takes it
         return 'text that cannot be stored'
+    except ValueError:   # NaN, or 1e999 read as infinity: written back, it is not JSON, and SQL's json_extract fails
+        return 'a number that cannot be stored'
     return None
 
 
@@ -492,11 +499,11 @@ class R2:
         except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as e:
             raise Unreachable('R2 unreachable on %s: %s' % (what, e))
 
-    def list(self, limit):
-        """[(key, size, last modified)] under PREFIX, in name order, at most limit."""
+    def list(self, pages):
+        """([(key, size, last modified)] under PREFIX, in name order, whether more were left after so many pages)."""
         found, token = [], None
-        while len(found) < limit:
-            query = {'list-type': '2', 'prefix': PREFIX, 'max-keys': str(min(1000, limit - len(found)))}
+        for _ in range(pages):
+            query = {'list-type': '2', 'prefix': PREFIX, 'max-keys': '1000'}
             if token:
                 query['continuation-token'] = token
             _, body = self.call('GET', query=query)
@@ -506,8 +513,8 @@ class R2:
                               c.findtext(S3 + 'LastModified')))
             token = root.findtext(S3 + 'NextContinuationToken')
             if root.findtext(S3 + 'IsTruncated') != 'true' or not token:
-                break
-        return found[:limit]
+                return found, False
+        return found, True
 
     def get(self, key):
         return self.call('GET', key)[1]
@@ -634,51 +641,62 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
         'SELECT key, batch, sha256, status, reason FROM event_batches')}
     by_batch = {}
     for key, (batch, sha, status, _) in stored.items():
-        if status != 'duplicate' and batch:
+        if status not in ('duplicate', 'short') and batch:
             by_batch.setdefault(batch, (key, sha))
-    objects = r2.list(MAX_OBJECTS)
+    objects, unlisted = r2.list(MAX_PAGES)
+    objects = [(key or '', size, arrival_day(key or '', modified)) for key, size, modified in objects]
+    fresh = [o for o in objects if o[0] not in stored]
+    known = [o for o in objects if o[0] in stored]
+    # Known ones to read again, those that must go first.
+    looks = sorted((not too_old(day), key) for key, _, day in known
+                   if stored[key][2] == 'short' or (stored[key][2] == 'rejected' and too_old(day)))
+    looks = {key for _, key in looks[:MAX_OBJECTS]}
     pulled = now().strftime('%Y-%m-%dT%H:%M:%SZ')
     delete, left, expired, counts = [], [], [], Counts()
     new = again = 0
 
     def record(key, batch, day, data, sha, status, reason, lines=(0, 0, 0, 0)):
-        data_db.execute('INSERT INTO event_batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        data_db.execute('INSERT OR REPLACE INTO event_batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                         (key, batch, day, len(data), sha) + tuple(lines) + (status, reason, pulled))
 
-    def reject(key, day, size, sha, reason):
+    def reject(key, day, size, sha, reason, seen=True):
         """A rejected object stays in the bucket, named every run, until it is KEEP_REJECTED_DAYS old."""
         o = {'key': key, 'sha256': sha, 'bytes': size, 'arrived': day, 'reason': reason}
-        if too_old(day):
+        if too_old(day) and seen:   # one this run did not read waits for a run that does
             expired.append(o)
             delete.append(dict(o, stored='rejected'))
         else:
             left.append(o)
 
-    for key, size, modified in objects:
-        key = key or ''
-        day = arrival_day(key, modified)
+    for key, size, day in fresh[:MAX_OBJECTS] + known:
         m = KEY.match(key)
         batch = m.group(2) if m else ''
         if key in stored:
             _, sha, status, reason = stored[key]
-            if status != 'rejected':
+            if status not in ('rejected', 'short'):
                 delete.append({'key': key, 'sha256': sha, 'bytes': size, 'stored': 'earlier run'})
                 again += 1
                 continue
-            if too_old(day):   # the last look: what goes is what was read, or a copy of it is kept first
+            if key not in looks:
+                reject(key, day, size, sha, reason, seen=False)
+                continue
+            if status == 'rejected':   # the last look: what goes is what was read, or a copy of it is kept first
                 data = r2.get(key)
                 was, sha = sha, hashlib.sha256(data).hexdigest()
                 if sha != was:
                     keep(out, 'raw/rejected', key, data)
                     reason = '%s; other bytes than when it was first read' % reason
-            reject(key, day, size, sha, reason)
-            continue
+                reject(key, day, size, sha, reason)
+                continue
         data = r2.get(key)
         sha = hashlib.sha256(data).hexdigest()
-        if len(data) != size:   # not recorded, so the next run reads it again; a copy is kept only when it goes
+        if len(data) != size:   # a later run reads it again; a copy is kept only when it goes
+            reason = 'got %d bytes, the listing said %d' % (len(data), size)
+            with data_db:
+                record(key, batch, day, data, sha, 'short', reason)
             if too_old(day):
                 keep(out, 'raw/rejected', key, data)
-            reject(key, day, len(data), sha, 'got %d bytes, the listing said %d' % (len(data), size))
+            reject(key, day, len(data), sha, reason)
             continue
         if not m or (batch in by_batch and by_batch[batch][1] != sha):
             reason = ('batch id of %s, with other bytes' % by_batch[batch][0] if m
@@ -721,8 +739,10 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
               % (KEEP_REJECTED_DAYS, o['key'], o['reason']))
     for name in sorted(counts.unlisted):
         print('📋 not in the event list: %s (%d)' % (name, counts.unlisted[name]))
-    if len(objects) == MAX_OBJECTS:
-        print('⏳ stopped at %d objects: the rest come next run' % MAX_OBJECTS)
+    if len(fresh) > MAX_OBJECTS:
+        print('⏳ stopped at %d new objects: %d more wait for the next run' % (MAX_OBJECTS, len(fresh) - MAX_OBJECTS))
+    if unlisted:
+        print('⚠️  stopped listing at %d names: the bucket holds more, and new ones may be among them' % len(objects))
     return {'bucket': bucket, 'app': app, 'pulled': pulled, 'events': counts.events,
             'unlisted': counts.unlisted, 'delete': delete, 'left': left}
 
