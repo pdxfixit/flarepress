@@ -609,7 +609,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(json.loads(details), big)
         self.assertEqual(self.query("SELECT json_extract(details, '$.control') FROM events WHERE seq = 0", 'events.sqlite3'),
                          [(2.0 ** 64,)])
-        self.assertEqual(self.query("SELECT json_extract(key, '$.control') FROM daily_events ORDER BY LENGTH(key) DESC LIMIT 1"),
+        self.assertEqual(self.query("SELECT json_extract(key, '$.control') FROM daily_events WHERE key LIKE '%18446744073709551616%'"),
                          [(2.0 ** 64,)], 'the stats page reads its keys this way')
 
     def test_unreachable_exits_75(self):
