@@ -56,6 +56,13 @@ class Public(unittest.TestCase):
                 self.assertEqual(stray, [], 'domains in %s: use example.com or *.test' % rel)
                 self.assertIsNone(HEX_ID.search(low), 'an account, zone or database id in %s' % rel)
 
+    def test_vendored_files_do_not_name_the_owner(self):
+        """Apps copy events/*.js into their own public repos, some of which refuse the owner's first name."""
+        for rel in tracked():
+            if rel.startswith('events/'):
+                with open(os.path.join(ROOT, rel), encoding='utf-8') as f, self.subTest(file=rel):
+                    self.assertIsNone(re.search(r'\b' + 'be' + r'n\b', f.read(), re.I), "write 'owner' in %s" % rel)
+
 
 if __name__ == '__main__':
     unittest.main()
