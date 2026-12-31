@@ -15,7 +15,8 @@ The runner (pdxfixit/telemetry, README "The job contract") runs it from this rep
                                           played each day), `daily_players` (how many), and `event_batches` (one row
                                           per object, so none is counted twice)
           $TELEMETRY_OUT/raw/<key>        each object as it came; one with a bad line under raw/rejected/<key>
-          $TELEMETRY_OUT/manifest.json    "delete": the objects stored, "left": the objects kept in the bucket
+          $TELEMETRY_OUT/manifest.json    "delete": the objects stored, and the rejected ones past REJECTED_DAYS;
+                                          "left": the objects kept in the bucket
   ack   deletes exactly the objects manifest.json lists under "delete", and nothing else. The runner calls it only
         after it stored the run.
 
@@ -25,8 +26,8 @@ counts it by, and its `details` keys which keys are expected. Default: ../teleme
 and named in the output: the list is fixed, not the data.
 
 The check. A line is a JSON object with exactly the record's columns, of the right types, for --app. A line that
-fails is not stored; its object is kept in the bucket for good (never in "delete"), and its bytes go under
-raw/rejected/. The object's good lines are stored. An object not named as the Worker names it is left unread.
+fails is not stored; its object stays in the bucket until REJECTED_DAYS after the day in its name, then goes in
+"delete", and its bytes go under raw/rejected/. The object's good lines are stored. An object not named as the Worker names it is left unread.
 
 Duplicates. The client sends a batch again with the same id until it gets a 2xx, and a retry across midnight UTC lands
 under the next day's name. A batch id already stored is not counted again; the copy is deleted when its bytes match.
@@ -56,6 +57,7 @@ import xml.etree.ElementTree as ET
 
 PREFIX = 'v1/'
 UNREACHABLE = 75
+REJECTED_DAYS = 30   # the privacy policy's limit for files as sent (pdxfixit/privacy src/_shared/rules.md)
 MAX_OBJECTS = 1000   # per run, so one run's work and the runner's writes stay bounded
 S3 = '{http://s3.amazonaws.com/doc/2006-03-01/}'
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -591,6 +593,11 @@ def pull(env, app, bucket, events_path):
     return 0
 
 
+def expired(day, today):
+    """Whether a rejected object named for this UTC day has been kept REJECTED_DAYS."""
+    return day <= (today - datetime.timedelta(days=REJECTED_DAYS)).strftime('%Y-%m-%d')
+
+
 def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
     stored = {row[0]: row[1:] for row in data_db.execute(
         'SELECT key, batch, sha256, status, reason FROM event_batches')}
@@ -599,9 +606,10 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
         if status != 'duplicate':
             by_batch.setdefault(batch, (key, sha))
     objects = r2.list(MAX_OBJECTS)
-    pulled = now().strftime('%Y-%m-%dT%H:%M:%SZ')
+    started = now()
+    pulled = started.strftime('%Y-%m-%dT%H:%M:%SZ')
     delete, left, counts = [], [], Counts()
-    new = again = 0
+    new = again = old = 0
     for key, size in objects:
         m = KEY.match(key or '')
         if not m:
@@ -609,7 +617,10 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
             continue
         if key in stored:
             _, sha, status, reason = stored[key]
-            if status == 'rejected':
+            if status == 'rejected' and expired(m.group(1), started):
+                delete.append({'key': key, 'sha256': sha, 'bytes': size, 'stored': 'rejected, past %d days' % REJECTED_DAYS})
+                old += 1
+            elif status == 'rejected':
                 left.append({'key': key, 'bytes': size, 'reason': reason})
             else:
                 delete.append({'key': key, 'sha256': sha, 'bytes': size, 'stored': 'earlier run'})
@@ -659,6 +670,8 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
             new += 1
     print('⬇️  %s: %d objects listed, %d new (%d events), %d stored by an earlier run, %d left in the bucket'
           % (bucket, len(objects), new, counts.events, again, len(left)))
+    if old:
+        print('🗑️  %d rejected past %d days, for ack to delete' % (old, REJECTED_DAYS))
     for o in left:
         print('⚠️  left %s: %s' % (o['key'], o['reason']))
     for name in sorted(counts.unlisted):

@@ -111,7 +111,8 @@ day, app, platform, form, version, event, and `key`: a sorted JSON object of the
 `events.toml`, null when absent), adds to `day_players` and recounts `daily_players`, all in `data.sqlite3`,
 keeps each object under `raw/` and writes `manifest.json`. `event_batches` in `data.sqlite3` has one row per
 object, so a batch id is counted once, however many times or days it arrived. An object with a bad line keeps
-its good lines, goes under `raw/rejected/` and stays in the bucket for good. An event or details key that
+its good lines, goes under `raw/rejected/` and stays in the bucket until 30 days after the day in its name
+(`REJECTED_DAYS`, the privacy policy's limit for files as sent); the next run then lists it for `ack` to delete. An event or details key that
 `events.toml` lacks is stored, counted and named in the output. `ack` deletes exactly the manifest's `delete`
 keys. Exit 0, 75 when R2 does not answer, 1 on any other failure. `--events` defaults to
 `../telemetry/events.toml` beside this repo. The R2 token: Object Read & Write, that bucket only.

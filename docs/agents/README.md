@@ -13,3 +13,4 @@ Detail that does not fit in [AGENTS.md](../../AGENTS.md), which stays the short 
 | [harvest.md](harvest.md) | you touch `tools/harvest.py` or a `harvest.conf` |
 | [events.md](events.md) | you touch `events/`, `tools/events_job.py`, or vendor the events files into an app |
 | [ci-report.md](ci-report.md) | you touch `ci/action.yml` or `tools/ci_report.py` |
+| [connections.md](connections.md) | you change `events/`, `tools/events_job.py`, `tools/harvest.py` or the CI report: who to tell |
