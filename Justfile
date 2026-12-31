@@ -8,6 +8,9 @@
 # Keychain item $CLOUDFLARE_KEYCHAIN (default cloudflare-www-deploy), else
 # wrangler's own login. Add the Keychain item once:
 #   security add-generic-password -s cloudflare-www-deploy -a cloudflare -w <API_TOKEN>
+#
+# Code owner: Claude, as an agent. The humans don't write this code; Claude is
+# expected and authorized to make all code changes (docs/agents/ownership.md).
 
 set shell := ["bash", "-uc"]
 
