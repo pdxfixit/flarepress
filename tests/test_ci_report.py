@@ -221,6 +221,19 @@ class CiReportTest(unittest.TestCase):
         self.assertIn("RELEASE_WHEN: ${{ github.event_name == 'workflow_run' && 'changed' || 'always' }}", release)
         self.assertRegex(test, r'(?m)^name: test$')
 
+    def test_a_commit_is_tested_once_and_main_always_on_both_systems(self):
+        # The owner, 2026-12-31: no duplicate push and pull request runs, outdated runs cancelled, macOS on main and
+        # releases only; every check that guards a release stays.
+        with open(os.path.join(ROOT, '.github', 'workflows', 'test.yml')) as f:
+            test = f.read()
+        on = re.search(r'(?m)^on:\n((?: .*\n)+)', test).group(1)
+        self.assertEqual(on, '  push:\n    branches: [main]\n  pull_request:\n  workflow_dispatch:\n  workflow_call:\n',
+                         'no path filter either: test_public.py checks the docs')
+        self.assertIn("group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}\n", test,
+                      "a cancelled run on main would skip its commit's release")
+        self.assertIn("""os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || """
+                      """'["ubuntu-24.04", "macos-15"]') }}\n""", test)
+
     def test_the_action_runs_this_file_and_never_fails(self):
         with open(os.path.join(ROOT, 'ci', 'action.yml')) as f:
             src = f.read()
