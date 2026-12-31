@@ -111,7 +111,7 @@ types, `app` equal to `--app`, `platform` equal to the app's in `events.toml`. I
 `$TELEMETRY_OUT/events.sqlite3` (table `events`, key `app, session, seq`, plus `received`, the UTC day the upload
 arrived), adds counts to `daily_events` (keyed by
 day, app, platform, form, version, event, and `key`: a sorted JSON object of the event's `summary` keys from
-`events.toml`, null when absent), adds to `day_players` and recounts `daily_players`, all in `data.sqlite3`,
+`events.toml`, null when absent), adds to `day_players` and recounts `daily_players` (never lower: `day_players` is emptied after a year), all in `data.sqlite3`,
 keeps each object under `raw/` and writes `manifest.json`. `event_batches` in `data.sqlite3` has one row per
 object, so a batch id is counted once, however many times or days it arrived. Its `sha256` was made
 with player codes in it, so the telemetry runner may set it to null after a year; the batch id still counts once. An event or details key that

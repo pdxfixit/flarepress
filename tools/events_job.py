@@ -612,8 +612,11 @@ def store(records, received, events_db, data_db, listed, counts):
             data_db.execute('INSERT OR IGNORE INTO day_players VALUES (?, ?, ?, ?, ?)',
                             (played, r['app'], r['platform'], r['form'], r['player']))
     for day in sorted(days):
-        data_db.execute('INSERT OR REPLACE INTO daily_players SELECT day, app, platform, form, COUNT(*) '
-                        'FROM day_players WHERE day = ? GROUP BY day, app, platform, form', (day,))
+        # never lower: day_players loses a day after a year, and an upload can still come for it
+        data_db.execute('INSERT INTO daily_players SELECT day, app, platform, form, COUNT(*) '
+                        'FROM day_players WHERE day = ? GROUP BY day, app, platform, form '
+                        'ON CONFLICT (day, app, platform, form) DO UPDATE SET players = MAX(players, excluded.players)',
+                        (day,))
     counts.events += added
     return added
 
