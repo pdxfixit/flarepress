@@ -448,6 +448,18 @@ class JobTest(JobBase):
         self.assertIn('3 bad lines (line 1: text that cannot be stored; line 2: bad seq; line 3: not JSON', left[okey(B3)])
         self.assertEqual(self.query('SELECT seq FROM events', 'events.sqlite3'), [(3,)])
 
+    def test_a_column_name_no_database_takes_is_rejected_not_a_failed_run_every_day(self):
+        FakeR2.objects[okey(B3)] = body(record(7, session='s-3'), dict(record(8, session='s-3'), **{'\ud800': 1}))
+        FakeR2.objects[okey(B4)] = body(dict(record(9, session='s-4'), **{'c' * 60000: 1}))
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        reasons = {o['key']: o['reason'] for o in self.manifest()['left']}
+        self.assertEqual(reasons[okey(B3)], '1 bad line (line 2: unknown columns \\ud800)')
+        self.assertLess(len(reasons[okey(B4)]), 300)
+        self.assertEqual(self.query('SELECT status, added FROM event_batches WHERE key = ?', args=(okey(B3),)),
+                         [('rejected', 1)])
+        self.assertEqual(len(self.manifest()['delete']), 2, 'the other uploads are stored')
+
     def test_a_player_on_a_device_whose_clock_is_ahead_is_filed_the_day_the_upload_arrived(self):
         far = 253402300799999   # the last ms of the year 9999
         day = 86400000
