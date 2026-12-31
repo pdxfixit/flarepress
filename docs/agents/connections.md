@@ -28,7 +28,8 @@ Flarepress has no policy page. Its code keeps promises made in the shared text, 
 | --- | --- |
 | No IP address stored | `events/events-worker.js` never reads it |
 | Off means nothing more is sent, except feedback | `events/events-client.js`: `enabled()` and `clear()` |
-| Files as sent are kept 30 days | `tools/events_job.py`: stored objects go at `ack`, rejected ones after `REJECTED_DAYS` |
+| Files as sent are kept 30 days | `tools/events_job.py`: stored objects go at `ack`, rejected ones after `KEEP_REJECTED_DAYS` |
+| The random code goes one year after its event | `tools/events_job.py`: a device date later than the upload's arrival never dates a player (`day_players`), and `events.received` gives the arrival day to telemetry's one-year rule |
 | Feedback carries only its text, the app's version and the date | `handleFeedback` in `events/events-worker.js` |
 | Country is the finest place kept | `tools/harvest.py` copies Cloudflare's daily totals by country; a D1 table it copies holds what the app put there |
 
