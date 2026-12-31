@@ -137,6 +137,8 @@ key, rollback, the telemetry harvest and its token, and telemetry events.
 
 ## Development
 
+Claude, as an agent, is the code owner and makes all code changes; the humans don't write this code.
+
 `just test` runs every test against local servers and throwaway repos. Nothing reaches
 Cloudflare. It needs `just`, `python3`, `curl`, `git` and `node` (for the events tests; skipped with a warning
 outside CI when it is missing). CI runs it on Linux and on macOS

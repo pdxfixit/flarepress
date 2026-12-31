@@ -1,5 +1,7 @@
 # Ownership and authority
 
+**Claude, as an agent, is the code owner.** The humans don't write this code. Claude is expected and authorized to make all code changes: code, tests, tooling, workflows and docs. Don't leave a code change for a human to write.
+
 **Claude agents manage this repo for its owner.** On 2026-11-14 the owner gave standing approval to make important decisions about it **without asking first**. Use that agency; don't hand back a choice you can make well.
 
 - **Yours to decide:** merging and landing to `main`, rebasing, deleting merged or superseded branches, worktrees and remote branches, evaluating unmerged work (land it if it is right, drop it if it is superseded), and reorganizing code, docs and tooling when that improves the repo (not changing what the product looks like or does where this file already reserves that for the owner).
