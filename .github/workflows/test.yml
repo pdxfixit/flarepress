@@ -1,30 +1,32 @@
-# The tools' tests (just test), on Linux and on macOS: there the tools run
-# under /bin/bash 3.2 and the system python3, as on the owner's Mac, so "Bash
-# 3.2 safe" is checked, not hoped. Nothing reaches Cloudflare. Runs on every
-# push to a branch (not tags: a release tags a commit that was already tested),
-# every pull request, and before every release (release.yml calls it).
+# The tools' tests (just test). Each commit is tested once per stage:
+#   pull request            Linux; a new push cancels the run it replaces
+#   main, and by hand       Linux and macOS: there the tools run under /bin/bash 3.2 and
+#                           the system python3, as on the owner's Mac, so "Bash 3.2 safe"
+#                           is checked, not hoped
+#   release (release.yml)   by hand: calls this file, both systems. Automatic: waits for main's run
+# A branch with no pull request: Actions → test → Run workflow, or `gh workflow run
+# test.yml --ref <branch>`. Docs-only changes run too: tests/test_public.py checks every
+# file for private names and ids. Nothing reaches Cloudflare.
 name: test
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
 permissions:
   contents: read
   actions: read
+# main: a group per run, so no commit's run is cancelled or dropped from the queue (a release waits for it).
+concurrency:
+  group: test-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            just: x86_64-unknown-linux-musl
-            sha256: 4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d
-          - os: macos-15
-            just: aarch64-apple-darwin
-            sha256: 50ae3e996c974a0bf32ea7d10f495070df33f1b43e0616b2769e3d4821ed8f48
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-15"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -32,10 +34,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install just 1.58.0 (checksum from its release's SHA256SUMS)
-        env:
-          TARGET: ${{ matrix.just }}
-          SHA256: ${{ matrix.sha256 }}
         run: |
+          case "$RUNNER_OS" in
+            Linux) TARGET=x86_64-unknown-linux-musl SHA256=4a5cc2f53e6f0f8c59092a6cc38291eb729d46a7dd95d3ae582008881b84931d ;;
+            macOS) TARGET=aarch64-apple-darwin SHA256=50ae3e996c974a0bf32ea7d10f495070df33f1b43e0616b2769e3d4821ed8f48 ;;
+          esac
           curl -sSfL -o "$RUNNER_TEMP/just.tgz" "https://github.com/casey/just/releases/download/1.58.0/just-1.58.0-$TARGET.tar.gz"
           echo "$SHA256  $RUNNER_TEMP/just.tgz" | shasum -a 256 -c -
           sudo tar xzf "$RUNNER_TEMP/just.tgz" -C /usr/local/bin just
