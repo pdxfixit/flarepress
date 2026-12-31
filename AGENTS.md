@@ -24,6 +24,7 @@ Detail is in [docs/agents/](docs/agents/README.md). Read the file when:
 | [harvest.md](docs/agents/harvest.md) | you touch `tools/harvest.py` or a `harvest.conf` |
 | [events.md](docs/agents/events.md) | you touch `events/`, `tools/events_job.py`, or vendor the events files into an app |
 | [ci-report.md](docs/agents/ci-report.md) | you touch `ci/action.yml` or `tools/ci_report.py` |
+| [connections.md](docs/agents/connections.md) | you change `events/`, `tools/events_job.py`, `tools/harvest.py` or the CI report: who to tell |
 
 ## App sites, Telemetry harvest, Telemetry events
 
