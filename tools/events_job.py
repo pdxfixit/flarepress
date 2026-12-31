@@ -823,7 +823,7 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db, convert
         if converter:
             reason = converter.check(key, data)
             if reason:
-                refuse(key, batch, day, data, sha, reason)
+                refuse(key, batch, day, data, sha, printable(reason))
                 continue
             waiting.append((Upload(key, batch, day, modified_at[key], data), sha))
         else:
@@ -837,7 +837,7 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db, convert
                 good, bad = made[key]
                 why = check(r, app, platform, converted=True)
                 if why:
-                    bad.append((len(good) + len(bad) + 1, why))
+                    bad.append((len(good) + len(bad) + 1, printable(why)))
                 else:
                     good.append(r)
         for u, sha in waiting:

@@ -902,6 +902,13 @@ class ConverterTest(JobBase):
         self.assertEqual(self.run_job('ack')[0], 0)
         self.assertEqual(list(FakeR2.objects), [bad])
 
+    def test_a_converters_reason_no_database_takes_never_stops_the_run(self):
+        self.write(CONVERTER.replace("return 'the bytes do not match the name'", "return 'x' * 500 + chr(0xd83d)"))
+        FakeR2.objects = {'v1/2026-10-15/watch-%s.log' % ('0' * 32): b'junk'}
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.manifest()['left'][0]['reason'], 'x' * job.MAX_TEXT + '…')
+
     def test_an_endless_summary_value_is_cut_in_the_count_and_whole_in_the_event(self):
         k, data = upload('s-3 5 %s\n' % ('w' * 5000))
         FakeR2.objects = {k: data}
