@@ -312,6 +312,22 @@ class JobTest(unittest.TestCase):
         self.assertEqual(self.query("SELECT n FROM daily_events WHERE event = 'control.use'"), [(3,)])
         self.assertEqual([o['key'] for o in self.manifest()['delete']], [okey(B2, day='2026-10-17')])
 
+    def test_a_late_upload_never_lowers_the_count_of_a_day_whose_players_are_gone(self):
+        self.run_job('pull')
+        self.run_job('ack')
+        self.seed_next_run()
+        day = "SELECT players FROM daily_players WHERE day = '2026-10-15'"
+        self.assertEqual(self.query(day), [(2,)])
+        c = sqlite3.connect(os.path.join(self.out, 'data.sqlite3'))
+        c.execute('DELETE FROM day_players')   # what the telemetry runner does after a year
+        c.commit()
+        c.close()
+        FakeR2.objects[okey(B3, day='2027-11-02')] = body(record(0, session='s-3', player='p-3', control='pencil'))
+        self.now = datetime.datetime(2027, 11, 2, 9, tzinfo=UTC)
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.query(day), [(2,)])
+
     def test_a_batch_whose_hash_was_blanked_is_still_counted_once(self):
         """The telemetry runner blanks a hash after a year: null, or '' where the column was still NOT NULL."""
         self.run_job('pull')
