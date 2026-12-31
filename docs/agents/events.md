@@ -136,3 +136,37 @@ device's date is later). `events.at` and `daily_events.day` keep the device's da
 `daily_players`, file the player under the arrival day when the device's date is later, and `events.received` gives
 that day to the runner's one-year rule for ids. Name both tables in the job's `ids`:
 `events = { columns = ["player"], time = "at", unit = "ms" }` besides `day_players`.
+
+**A converter** is for an app whose uploads cannot be the wire format (a compressed log of its own). It is one Python
+file in the app's repo, stdlib only, Python 3.8+; `events_job.py` does the rest: R2, the manifest, the tables, the
+counts, duplicates and deletion. Name it on both commands, or `ack` refuses the app's object names and deletes nothing:
+
+```toml
+run = ["python3", "tools/events_job.py", "pull", "--app", "example", "--bucket", "example-app-events",
+       "--events", "{src}/telemetry/events.toml", "--converter", "{src}/example/telemetry/converter.py"]
+ack = ["python3", "tools/events_job.py", "ack", "--bucket", "example-app-events",
+       "--converter", "{src}/example/telemetry/converter.py"]
+```
+
+| It defines | What it is |
+|---|---|
+| `KEY` | the object names, a compiled pattern matched from the start of the name (`v1/…`), ending in `$`. Group `day`: the UTC upload day. Group `batch`: the upload's id, the same when the same bytes are sent again |
+| `check(name, data)` | why the upload is refused, as short text without any player id, or `None`. `data` is the object's bytes, whole (their size matches the listing) and named as `KEY` says |
+| `convert(uploads, db)` | yields `(upload.key, record)` for every event. Called once a run with all its new uploads, and not at all when there are none |
+| `carry(db)` | optional: yields `(key, batch, day, bytes, sha256, reason)` for each upload the app's earlier job read; `reason` is `None` for a stored one, else why it was rejected |
+
+- An upload has `key`, `batch`, `day`, `modified` (R2's last-modified time, as text) and `data`. They come in no useful
+  order: a session that spans uploads is the converter's to sort.
+- A record is a dict of the twelve columns with `details` a dict. It passes the same check as a line of the wire format,
+  except that `tz` may be `None` and `at` may be 0. One that fails is not stored: its upload is rejected, as for a bad
+  line, and its other events are stored. An exception fails the run, and nothing is stored or deleted.
+- `db` is `data.sqlite3`. The converter makes and keeps its own tables there (`CREATE TABLE IF NOT EXISTS`, a primary
+  key, no name this job uses) and never writes this job's. Do not commit: the job does, after the last record.
+- A details key that starts with `_` is the converter's own and is not named as unlisted.
+- An upload `check` refuses is read and checked again every run until its 30 days are up, so a corrected converter
+  still takes it, and it holds no batch id: the same upload sent again whole is stored.
+- `carry` is called every run before the listing. Its rows go into `event_batches` unless they are there, so an upload
+  the earlier job stored is deleted and never converted again. Keep it until that job's tables are gone.
+- With a converter, `event_batches` counts events, not lines, in `lines`, `good` and `bad`.
+- When a batch id or an object's hash is made from text that holds a short player id, it can give the id back. Drop
+  `event_batches` rows after a year in the job's `ids`, and the earlier job's table with them.

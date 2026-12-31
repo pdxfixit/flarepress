@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The telemetry runner's job for an app's event batches in R2 (the shared wire format, docs/agents/events.md).
 
-    events_job.py pull --app APP --bucket BUCKET [--events FILE]
-    events_job.py ack --bucket BUCKET
+    events_job.py pull --app APP --bucket BUCKET [--events FILE] [--converter FILE]
+    events_job.py ack --bucket BUCKET [--converter FILE]
 
 The runner (pdxfixit/telemetry, README "The job contract") runs it from this repo's root in a fresh container:
 
@@ -46,13 +46,19 @@ Environment: TELEMETRY_OUT; R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (an R2 tok
 bucket only); R2_ACCOUNT_ID, the Cloudflare account (kept out of this public repo). R2_ENDPOINT replaces the
 Cloudflare endpoint (the tests' stand-in R2).
 
+An app whose uploads are not the wire format brings a converter (--converter, a Python file in the app's repo, on both
+commands): it names the uploads, checks each one and turns them into the standard's records; everything else is this
+job's. docs/agents/events.md, "A converter", is its contract. Without one, nothing here differs.
+
 Exit codes: 0 pulled (an empty bucket too), 75 R2 unreachable, 1 failed, 2 usage. Stdlib only, Python 3.8+: on 3.11+
 events.toml is read with tomllib, before that with read_toml below, which takes the subset events.toml uses.
 """
 import argparse
+import collections
 import datetime
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -74,7 +80,7 @@ MAX_PAGES = 100
 S3 = '{http://s3.amazonaws.com/doc/2006-03-01/}'
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 # the Worker's object name: v1/<UTC day>/<batch>.jsonl (events/events-worker.js objectKey)
-KEY = re.compile(r'^v1/(\d{4}-\d{2}-\d{2})/(' + UUID + r')\.jsonl$')
+KEY = re.compile(r'^v1/(?P<day>\d{4}-\d{2}-\d{2})/(?P<batch>' + UUID + r')\.jsonl$')
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_EVENTS = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'telemetry', 'events.toml')
 
@@ -138,7 +144,7 @@ CREATE TABLE IF NOT EXISTS event_batches (
     day      TEXT NOT NULL,      -- the day it arrived: the one in its name, else the bucket's last-modified date
     bytes    INTEGER NOT NULL,
     sha256   TEXT NOT NULL,
-    lines    INTEGER NOT NULL,
+    lines    INTEGER NOT NULL,   -- with a converter, the events it made from the upload
     good     INTEGER NOT NULL,   -- lines that passed the check
     added    INTEGER NOT NULL,   -- events stored and counted from it
     bad      INTEGER NOT NULL,
@@ -350,6 +356,44 @@ def load_events(path):
     return events, doc.get('apps') or {}
 
 
+# --- a converter ---------------------------------------------------------------------------------------------------
+
+# One new upload, as a converter gets it. modified: the bucket's last-modified time, as R2 writes it.
+Upload = collections.namedtuple('Upload', 'key batch day modified data')
+
+
+def load_converter(path):
+    """The app's converter module (docs/agents/events.md, "A converter"), or None without a path."""
+    if path is None:
+        return None
+    if not os.path.isfile(path):
+        raise Fail('no converter at %s' % path)
+    spec = importlib.util.spec_from_file_location('events_converter', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    groups = getattr(getattr(module, 'KEY', None), 'groupindex', {})
+    if 'day' not in groups or 'batch' not in groups:
+        raise Fail('%s: KEY must be a compiled pattern with the groups day and batch' % path)
+    for name in ('check', 'convert'):
+        if not callable(getattr(module, name, None)):
+            raise Fail('%s has no %s()' % (path, name))
+    return module
+
+
+def carry(converter, db):
+    """Add the uploads the app's own job read before this one to event_batches, so none still in the bucket counts
+    twice. Every run: one that job reads after a switch back is known here too."""
+    if not hasattr(converter, 'carry'):
+        return
+    pulled = now().strftime('%Y-%m-%dT%H:%M:%SZ')
+    rows = [(key, batch, day, size, sha, 0, 0, 0, 0, 'rejected' if reason else 'stored',
+             reason or "stored by the app's own job", pulled)
+            for key, batch, day, size, sha, reason in converter.carry(db)]
+    with db:
+        db.executemany('INSERT OR IGNORE INTO event_batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', rows)
+
+
 # --- the check -----------------------------------------------------------------------------------------------------
 
 
@@ -361,8 +405,9 @@ def is_text(v, empty=False):
     return isinstance(v, str) and (empty or v != '') and len(v) <= MAX_TEXT
 
 
-def check(record, app, platform=None):
-    """None when the record has the standard's shape for this app, else why not."""
+def check(record, app, platform=None, converted=False):
+    """None when the record has the standard's shape for this app, else why not. A converted record may lack what its
+    log did not say: tz None, and at 0."""
     if not isinstance(record, dict):
         return 'not a JSON object'
     missing = [c for c in COLUMNS if c not in record]
@@ -380,8 +425,8 @@ def check(record, app, platform=None):
         ('player', r['player'] is None or is_text(r['player'])),
         ('session', is_text(r['session'])),
         ('seq', is_int(r['seq']) and 0 <= r['seq'] < MAX_SEQ),
-        ('at', is_int(r['at']) and 0 < r['at'] < MAX_AT),
-        ('tz', is_int(r['tz']) and -1440 <= r['tz'] <= 1440),
+        ('at', is_int(r['at']) and (0 if converted else 1) <= r['at'] < MAX_AT),
+        ('tz', (converted and r['tz'] is None) or (is_int(r['tz']) and -1440 <= r['tz'] <= 1440)),
         ('event', is_text(r['event'])),
         ('screen', r['screen'] is None or is_text(r['screen'], empty=True)),
         ('details', isinstance(r['details'], dict)),
@@ -398,10 +443,10 @@ def check(record, app, platform=None):
     return None
 
 
-def arrival_day(key, modified):
+def arrival_day(key, modified, names=KEY):
     """The UTC day an object arrived: the one in its name, else the bucket's last-modified date, else today."""
-    m = KEY.match(key)
-    for day in (m.group(1) if m else '', (modified or '')[:10]):
+    m = names.match(key)
+    for day in (m.group('day') if m else '', (modified or '')[:10]):
         try:
             return datetime.datetime.strptime(day, '%Y-%m-%d').strftime('%Y-%m-%d')
         except ValueError:
@@ -534,8 +579,8 @@ def out_dir(env):
     return out
 
 
-def keep(out, sub, key, data):
-    if not KEY.match(key):   # someone else's name: never a path of its own
+def keep(out, sub, key, data, names=KEY):
+    if not names.match(key):   # someone else's name: never a path of its own
         key = 'unnamed/' + hashlib.sha256(key.encode('utf-8', 'replace')).hexdigest()
     path = os.path.join(out, sub, *key.split('/'))
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -576,9 +621,9 @@ class Counts:
         self.unlisted[name] = self.unlisted.get(name, 0) + 1
 
 
-def store(records, received, events_db, data_db, listed, counts):
+def store(records, received, events_db, data_db, listed, counts, converted=False):
     """Store the records not stored yet this run and count them; returns how many were new. received: the day their
-    object arrived."""
+    object arrived. A converter's own details keys start with _ and are in no event list, so they are not named."""
     added = 0
     days = set()
     for r in records:
@@ -598,7 +643,7 @@ def store(records, received, events_db, data_db, listed, counts):
         else:
             summary = spec[1]
             for k in sorted(r['details']):
-                if k not in spec[0]:
+                if k not in spec[0] and not (converted and k.startswith('_')):
                     counts.note('%s.%s' % (r['event'], k))
         day = utc_day(r['at'])
         data_db.execute(
@@ -617,7 +662,7 @@ def store(records, received, events_db, data_db, listed, counts):
     return added
 
 
-def pull(env, app, bucket, events_path):
+def pull(env, app, bucket, events_path, converter=None):
     listed, apps = load_events(events_path)
     platform = (apps.get(app) or {}).get('platform') if isinstance(apps.get(app), dict) else None
     out = out_dir(env)
@@ -626,8 +671,12 @@ def pull(env, app, bucket, events_path):
     events_db = sqlite3.connect(os.path.join(out, 'events.sqlite3'))
     try:
         data_db.executescript(DATA_DDL)
-        events_db.executescript(EVENTS_DDL)
-        manifest = run_pull(r2, out, app, bucket, listed, platform, data_db, events_db)
+        # a converted event may have no tz
+        events_db.executescript(EVENTS_DDL.replace('tz       INTEGER NOT NULL', 'tz       INTEGER') if converter
+                                else EVENTS_DDL)
+        if converter:
+            carry(converter, data_db)
+        manifest = run_pull(r2, out, app, bucket, listed, platform, data_db, events_db, converter)
     finally:
         data_db.close()
         events_db.close()
@@ -639,24 +688,30 @@ def pull(env, app, bucket, events_path):
     return 0
 
 
-def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
+def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db, converter=None):
+    names = converter.KEY if converter else KEY
     stored = {row[0]: row[1:] for row in data_db.execute(
-        'SELECT key, batch, sha256, status, reason FROM event_batches')}
+        'SELECT key, batch, sha256, status, reason, lines FROM event_batches')}
     by_batch = {}
-    for key, (batch, sha, status, _) in stored.items():
-        if status not in ('duplicate', 'short') and batch:
+    # Uploads a converter refused whole: nothing of theirs is stored, so they hold no batch id, and are checked again
+    # every run, as a corrected converter may take them.
+    refused = {key for key, row in stored.items() if converter and row[2] == 'rejected' and not row[4]}
+    for key, (batch, sha, status, _, _) in stored.items():
+        if status not in ('duplicate', 'short') and batch and key not in refused:
             by_batch.setdefault(batch, (key, sha))
     objects, unlisted = r2.list(MAX_PAGES)
-    objects = [(key or '', size, arrival_day(key or '', modified)) for key, size, modified in objects]
+    modified_at = {key or '': modified for key, _, modified in objects}
+    objects = [(key or '', size, arrival_day(key or '', modified, names)) for key, size, modified in objects]
     fresh = [o for o in objects if o[0] not in stored]
     known = [o for o in objects if o[0] in stored]
     # Known ones to read again, those that must go first.
     looks = sorted((not too_old(day), key) for key, _, day in known
-                   if stored[key][2] == 'short' or (stored[key][2] == 'rejected' and too_old(day)))
+                   if stored[key][2] == 'short' or key in refused or (stored[key][2] == 'rejected' and too_old(day)))
     looks = {key for _, key in looks[:MAX_OBJECTS]}
     pulled = now().strftime('%Y-%m-%dT%H:%M:%SZ')
     delete, left, expired, counts = [], [], [], Counts()
     new = again = 0
+    waiting = []   # a converter's: (Upload, sha256), converted together once every object is read
 
     def record(key, batch, day, data, sha, status, reason, lines=(0, 0, 0, 0)):
         data_db.execute('INSERT OR REPLACE INTO event_batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -671,11 +726,40 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
         else:
             left.append(o)
 
+    def refuse(key, batch, day, data, sha, reason):
+        """An object rejected whole: recorded and copied, once for the same bytes."""
+        was = stored.get(key, (None,) * 5)
+        same = was[2] == 'rejected' and was[1] == sha
+        if not (same and was[3] == reason):
+            with data_db:
+                record(key, batch, day, data, sha, 'rejected', reason)
+        if not same:
+            keep(out, 'raw/rejected', key, data, names)
+        reject(key, day, len(data), sha, reason)
+
+    def settle(key, batch, day, data, sha, good, bad, n, what='line'):
+        """Store an object's good records and say what became of it; returns 1 when it is stored whole."""
+        reason = None
+        if bad:
+            shown = '; '.join('%s %d: %s' % ((what,) + b) for b in bad[:3])
+            reason = '%d bad %s%s (%s)' % (len(bad), what, '' if len(bad) == 1 else 's', shown)
+        with data_db:
+            added = store(good, day, events_db, data_db, listed, counts, converter is not None)
+            record(key, batch, day, data, sha, 'rejected' if bad else 'stored', reason, (n, len(good), added, len(bad)))
+            events_db.commit()
+        if bad:
+            keep(out, 'raw/rejected', key, data, names)
+            reject(key, day, len(data), sha, reason)
+            return 0
+        keep(out, 'raw', key, data, names)
+        delete.append({'key': key, 'sha256': sha, 'bytes': len(data), 'stored': 'this run'})
+        return 1
+
     for key, size, day in fresh[:MAX_OBJECTS] + known:
-        m = KEY.match(key)
-        batch = m.group(2) if m else ''
+        m = names.match(key)
+        batch = m.group('batch') if m else ''
         if key in stored:
-            _, sha, status, reason = stored[key]
+            _, sha, status, reason, _ = stored[key]
             if status not in ('rejected', 'short'):
                 delete.append({'key': key, 'sha256': sha, 'bytes': size, 'stored': 'earlier run'})
                 again += 1
@@ -683,11 +767,12 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
             if key not in looks:
                 reject(key, day, size, sha, reason, seen=False)
                 continue
-            if status == 'rejected':   # the last look: what goes is what was read, or a copy of it is kept first
+            if status == 'rejected' and key not in refused:
+                # the last look: what goes is what was read, or a copy of it is kept first
                 data = r2.get(key)
                 was, sha = sha, hashlib.sha256(data).hexdigest()
                 if sha != was:
-                    keep(out, 'raw/rejected', key, data)
+                    keep(out, 'raw/rejected', key, data, names)
                     reason = '%s; other bytes than when it was first read' % reason
                 reject(key, day, size, sha, reason)
                 continue
@@ -698,16 +783,13 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
             with data_db:
                 record(key, batch, day, data, sha, 'short', reason)
             if too_old(day):
-                keep(out, 'raw/rejected', key, data)
+                keep(out, 'raw/rejected', key, data, names)
             reject(key, day, len(data), sha, reason)
             continue
         if not m or (batch in by_batch and by_batch[batch][1] != sha):
             reason = ('batch id of %s, with other bytes' % by_batch[batch][0] if m
                       else 'not named as the Worker names objects')
-            with data_db:
-                record(key, batch, day, data, sha, 'rejected', reason)
-            keep(out, 'raw/rejected', key, data)
-            reject(key, day, len(data), sha, reason)
+            refuse(key, batch, day, data, sha, reason)
             continue
         if batch in by_batch:
             first = by_batch[batch][0]
@@ -715,24 +797,29 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
                 record(key, batch, day, data, sha, 'duplicate', 'a copy of %s' % first)
             delete.append({'key': key, 'sha256': sha, 'bytes': len(data), 'stored': 'copy of ' + first})
             continue
-        good, bad, nlines = read_lines(data, app, platform)
-        reason = None
-        if bad:
-            shown = '; '.join('line %d: %s' % b for b in bad[:3])
-            reason = '%d bad line%s (%s)' % (len(bad), '' if len(bad) == 1 else 's', shown)
-        with data_db:
-            added = store(good, day, events_db, data_db, listed, counts)
-            record(key, batch, day, data, sha, 'rejected' if bad else 'stored', reason,
-                   (nlines, len(good), added, len(bad)))
-            events_db.commit()
-        by_batch[batch] = (key, sha)
-        if bad:
-            keep(out, 'raw/rejected', key, data)
-            reject(key, day, len(data), sha, reason)
+        if converter:
+            reason = converter.check(key, data)
+            if reason:
+                refuse(key, batch, day, data, sha, reason)
+                continue
+            waiting.append((Upload(key, batch, day, modified_at[key], data), sha))
         else:
-            keep(out, 'raw', key, data)
-            delete.append({'key': key, 'sha256': sha, 'bytes': len(data), 'stored': 'this run'})
-            new += 1
+            good, bad, nlines = read_lines(data, app, platform)
+            new += settle(key, batch, day, data, sha, good, bad, nlines)
+        by_batch[batch] = (key, sha)
+    if waiting:
+        made = {u.key: ([], []) for u, _ in waiting}
+        with data_db:   # the converter's own tables change with it
+            for key, r in converter.convert([u for u, _ in waiting], data_db):
+                good, bad = made[key]
+                why = check(r, app, platform, converted=True)
+                if why:
+                    bad.append((len(good) + len(bad) + 1, why))
+                else:
+                    good.append(r)
+        for u, sha in waiting:
+            good, bad = made[u.key]
+            new += settle(u.key, u.batch, u.day, u.data, sha, good, bad, len(good) + len(bad), 'event')
     print('⬇️  %s: %d objects listed, %d new (%d events), %d stored by an earlier run, %d left in the bucket'
           % (bucket, len(objects), new, counts.events, again, len(left)))
     for o in left:
@@ -750,19 +837,20 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
             'unlisted': counts.unlisted, 'delete': delete, 'left': left}
 
 
-def may_delete(o):
+def may_delete(o, names=KEY):
     """Whether a manifest entry is one pull writes: an object of the Worker's, or a rejected one past its days."""
     key = o.get('key') if isinstance(o, dict) else None
     if not isinstance(key, str):
         return False
-    if KEY.match(key):
+    if names.match(key):
         return True
     arrived = o.get('arrived')
     return (key.startswith(PREFIX) and o.get('stored') == 'rejected' and isinstance(arrived, str)
             and re.match(r'^\d{4}-\d{2}-\d{2}$', arrived) is not None and too_old(arrived))
 
 
-def ack(env, bucket):
+def ack(env, bucket, converter=None):
+    names = converter.KEY if converter else KEY
     out = out_dir(env)
     try:
         with open(os.path.join(out, 'manifest.json')) as f:
@@ -772,7 +860,7 @@ def ack(env, bucket):
     if manifest.get('bucket') != bucket:
         raise Fail('manifest.json names bucket %r, not %s' % (manifest.get('bucket'), bucket))
     listed = manifest.get('delete', [])
-    bad = [o for o in listed if not may_delete(o)]
+    bad = [o for o in listed if not may_delete(o, names)]
     if bad:
         raise Fail('manifest.json lists keys the Worker never writes, so nothing was deleted: %s' % bad[:5])
     keys = [o['key'] for o in listed]
@@ -803,8 +891,10 @@ def main(argv, env=None):
     p.add_argument('--app', required=True, dest='app_name')
     p.add_argument('--bucket', required=True)
     p.add_argument('--events', default=DEFAULT_EVENTS)
+    p.add_argument('--converter')
     a = sub.add_parser('ack')
     a.add_argument('--bucket', required=True)
+    a.add_argument('--converter')
     try:
         args = parser.parse_args(argv[1:])
         if not args.cmd:
@@ -815,9 +905,10 @@ def main(argv, env=None):
         sys.stderr.write(__doc__ + '\n🛑 %s\n' % e)
         return 2
     try:
+        converter = load_converter(args.converter)
         if args.cmd == 'pull':
-            return pull(env, args.app_name, args.bucket, args.events)
-        return ack(env, args.bucket)
+            return pull(env, args.app_name, args.bucket, args.events, converter)
+        return ack(env, args.bucket, converter)
     except Unreachable as e:
         print('📵 %s' % e, file=sys.stderr)
         return UNREACHABLE
