@@ -129,7 +129,7 @@ function start(opts) {
   const app = String(appName);
   const version = String(opts.version);
   const endpoint = opts.endpoint ?? "/api/events";
-  const interval = opts.interval ?? 300000; // 5 minutes: one Worker request per open page per 5 minutes (Ben, 2026-10-16)
+  const interval = opts.interval ?? 300000; // 5 minutes: one Worker request per open page per 5 minutes (owner, 2026-10-16)
   const maxRecords = opts.maxRecords ?? 5000;
   const enabled = typeof opts.enabled === "function" ? opts.enabled : () => false;
   const prefix = `events:${app}:`;
