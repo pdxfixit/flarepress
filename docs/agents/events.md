@@ -168,5 +168,6 @@ ack = ["python3", "tools/events_job.py", "ack", "--bucket", "example-app-events"
 - `carry` is called every run before the listing. Its rows go into `event_batches` unless they are there, so an upload
   the earlier job stored is deleted and never converted again. Keep it until that job's tables are gone.
 - With a converter, `event_batches` counts events, not lines, in `lines`, `good` and `bad`.
-- When a batch id or an object's hash is made from text that holds a short player id, it can give the id back. Drop
-  `event_batches` rows after a year in the job's `ids`, and the earlier job's table with them.
+- When a batch id or an object's hash is made from text that holds a short player id, it can give the id back. The job's
+  `ids` may drop `event_batches` rows after a year (the earlier job's table with them, or `carry` puts them back) only
+  when the app itself discards unsent data well before that: an upload sent again after its row went is counted twice.
