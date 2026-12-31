@@ -544,6 +544,12 @@ def keep(out, sub, key, data):
         f.write(data)
 
 
+def printable(why):
+    """A reason that quotes the upload's own names, short, and as text a database and a terminal take."""
+    why = why.encode('utf-8', 'backslashreplace').decode('utf-8')
+    return why if len(why) <= MAX_TEXT else why[:MAX_TEXT] + '…'
+
+
 def read_lines(data, app, platform):
     """([good records], [(line number, reason)], line count); a body that is not UTF-8 is one reason for line 0."""
     try:
@@ -562,7 +568,7 @@ def read_lines(data, app, platform):
             continue
         why = check(record, app, platform)
         if why:
-            bad.append((n, why))
+            bad.append((n, printable(why)))
         else:
             good.append(record)
     return good, bad, len(lines)
