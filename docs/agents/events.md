@@ -82,7 +82,8 @@ screen side and a coarse pointer: `phone` under 600 px, `tablet`, or `desktop`).
 `session` (random per page load), `seq`, `at` (UTC ms) and `tz` (minutes east of UTC). Records queue in memory and
 `localStorage`; batches go every 5 minutes while shown, and by beacon when the page is hidden or on `pagehide`. A batch
 is dropped only after a 2xx. A page that closed with records queued is sent by the app's next page load. While
-`enabled()` is false nothing is recorded or sent, and queued records are cleared. Register the app's own
+`enabled()` is false nothing is recorded or sent, and queued records are cleared; it is checked again before each
+batch, so only a request already on its way finishes. Register the app's own
 `visibilitychange` listener before `init`, so its `app.background` record rides the beacon.
 
 **A native app** posts the same batches to the standalone Worker with an `X-Events-Key` header equal to its
@@ -110,9 +111,10 @@ types, `app` equal to `--app`, `platform` equal to the app's in `events.toml`. I
 `$TELEMETRY_OUT/events.sqlite3` (table `events`, key `app, session, seq`, plus `received`, the UTC day the upload
 arrived), adds counts to `daily_events` (keyed by
 day, app, platform, form, version, event, and `key`: a sorted JSON object of the event's `summary` keys from
-`events.toml`, null when absent), adds to `day_players` and recounts `daily_players`, all in `data.sqlite3`,
+`events.toml`, null when absent), adds to `day_players` and recounts `daily_players` (never lower: `day_players` is emptied after a year), all in `data.sqlite3`,
 keeps each object under `raw/` and writes `manifest.json`. `event_batches` in `data.sqlite3` has one row per
-object, so a batch id is counted once, however many times or days it arrived. An event or details key that
+object, so a batch id is counted once, however many times or days it arrived. Its `sha256` was made
+with player codes in it, so the telemetry runner may set it to null after a year; the batch id still counts once. An event or details key that
 `events.toml` lacks is stored, counted and named in the output. A `screen.view` with no `to` gets the
 record's `screen` as its `to`: the app has already moved when it sends one. `ack` deletes exactly the manifest's `delete`
 keys. Exit 0, 75 when R2 does not answer, 1 on any other failure. `--events` defaults to
@@ -167,6 +169,7 @@ ack = ["python3", "tools/events_job.py", "ack", "--bucket", "example-app-events"
   still takes it, and it holds no batch id: the same upload sent again whole is stored.
 - `carry` is called every run before the listing. Its rows go into `event_batches` unless they are there, so an upload
   the earlier job stored is deleted and never converted again. Keep it until that job's tables are gone.
+- A summary value longer than 200 characters is cut there in `daily_events.key`; the event keeps it whole.
 - With a converter, `event_batches` counts events, not lines, in `lines`, `good` and `bad`.
 - When a batch id or an object's hash is made from text that holds a short player id, it can give the id back. The job's
   `ids` may drop `event_batches` rows after a year (the earlier job's table with them, or `carry` puts them back) only

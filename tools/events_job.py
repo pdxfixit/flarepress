@@ -39,7 +39,8 @@ arrival day when the device's date is later, so the runner's one-year rule for i
 for a date that is years away; `events.received` tells the rule the same for the events.
 
 Duplicates. The client sends a batch again with the same id until it gets a 2xx, and a retry across midnight UTC lands
-under the next day's name. A batch id already stored is not counted again; the copy is deleted when its bytes match.
+under the next day's name. A batch id already stored is not counted again; the copy is deleted when its bytes match,
+or when the first one's hash was blanked: it was made with player codes in it, so the runner may drop it after a year.
 Within a run, an event key seen twice is stored and counted once.
 
 Environment: TELEMETRY_OUT; R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (an R2 token, Object Read & Write on this
@@ -143,7 +144,7 @@ CREATE TABLE IF NOT EXISTS event_batches (
     batch    TEXT NOT NULL,      -- its batch id (X-Batch); '' when it is not named as the Worker names objects
     day      TEXT NOT NULL,      -- the day it arrived: the one in its name, else the bucket's last-modified date
     bytes    INTEGER NOT NULL,
-    sha256   TEXT NOT NULL,
+    sha256   TEXT,               -- of its bytes, player codes included, so the runner may blank it
     lines    INTEGER NOT NULL,   -- with a converter, the events it made from the upload
     good     INTEGER NOT NULL,   -- lines that passed the check
     added    INTEGER NOT NULL,   -- events stored and counted from it
@@ -463,8 +464,12 @@ def utc_day(ms):
     return datetime.datetime.fromtimestamp(ms / 1000.0, datetime.timezone.utc).strftime('%Y-%m-%d')
 
 
-def summary_key(details, keys):
-    return json.dumps({k: details.get(k) for k in keys}, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+def summary_key(details, keys, cut=False):
+    """daily_events.key. cut: a text is cut at MAX_TEXT, as a converted upload has no 64 KB limit and D1 has one a row."""
+    said = {k: details.get(k) for k in keys}
+    if cut:
+        said = {k: v[:MAX_TEXT] if isinstance(v, str) else v for k, v in said.items()}
+    return json.dumps(said, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
 # --- S3 signing (the telemetry runner's sigv4, with a query string for ListObjectsV2) ---------------------------------
@@ -649,15 +654,19 @@ def store(records, received, events_db, data_db, listed, counts, converted=False
         data_db.execute(
             'INSERT INTO daily_events VALUES (?, ?, ?, ?, ?, ?, ?, 1) '
             'ON CONFLICT (day, app, platform, form, version, event, key) DO UPDATE SET n = n + 1',
-            (day, r['app'], r['platform'], r['form'], r['version'], r['event'], summary_key(r['details'], summary)))
+            (day, r['app'], r['platform'], r['form'], r['version'], r['event'],
+             summary_key(r['details'], summary, converted)))
         if r['player']:
             played = min(day, received)   # a date after the arrival is a wrong clock's
             days.add(played)
             data_db.execute('INSERT OR IGNORE INTO day_players VALUES (?, ?, ?, ?, ?)',
                             (played, r['app'], r['platform'], r['form'], r['player']))
     for day in sorted(days):
-        data_db.execute('INSERT OR REPLACE INTO daily_players SELECT day, app, platform, form, COUNT(*) '
-                        'FROM day_players WHERE day = ? GROUP BY day, app, platform, form', (day,))
+        # never lower: day_players loses a day after a year, and an upload can still come for it
+        data_db.execute('INSERT INTO daily_players SELECT day, app, platform, form, COUNT(*) '
+                        'FROM day_players WHERE day = ? GROUP BY day, app, platform, form '
+                        'ON CONFLICT (day, app, platform, form) DO UPDATE SET players = MAX(players, excluded.players)',
+                        (day,))
     counts.events += added
     return added
 
@@ -671,6 +680,7 @@ def pull(env, app, bucket, events_path, converter=None):
     events_db = sqlite3.connect(os.path.join(out, 'events.sqlite3'))
     try:
         data_db.executescript(DATA_DDL)
+        let_hashes_go(data_db)
         # a converted event may have no tz
         events_db.executescript(EVENTS_DDL.replace('tz       INTEGER NOT NULL', 'tz       INTEGER') if converter
                                 else EVENTS_DDL)
@@ -686,6 +696,13 @@ def pull(env, app, bucket, events_path, converter=None):
         f.write('\n')
     os.replace(tmp, os.path.join(out, 'manifest.json'))
     return 0
+
+
+def let_hashes_go(db):
+    """An archive made when event_batches.sha256 was NOT NULL gets today's table, rows unchanged."""
+    if any(c[1] == 'sha256' and c[3] for c in db.execute('PRAGMA table_info(event_batches)')):
+        db.executescript('BEGIN; ALTER TABLE event_batches RENAME TO event_batches_old;' + DATA_DDL +
+                         'INSERT INTO event_batches SELECT * FROM event_batches_old; DROP TABLE event_batches_old; COMMIT;')
 
 
 def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db, converter=None):
@@ -786,7 +803,7 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db, convert
                 keep(out, 'raw/rejected', key, data, names)
             reject(key, day, len(data), sha, reason)
             continue
-        if not m or (batch in by_batch and by_batch[batch][1] != sha):
+        if not m or (batch in by_batch and (by_batch[batch][1] or sha) != sha):
             reason = ('batch id of %s, with other bytes' % by_batch[batch][0] if m
                       else 'not named as the Worker names objects')
             refuse(key, batch, day, data, sha, reason)

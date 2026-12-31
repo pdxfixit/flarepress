@@ -211,6 +211,23 @@ test("the switch: off sends nothing and records nothing; turning it off clears t
   assert.equal(p.storage.length, 0);
 });
 
+for (const [name, during] of [
+  ["the switch goes off", (e) => e.turn(false)],
+  ["the switch goes off and on again, clearing the queue", (e) => { e.turn(false); e.clear(); e.turn(true); }],
+]) {
+  test(`${name} while batches are being sent: the rest are not sent`, async () => {
+    const p = page();
+    let e;
+    p.globals.fetch = async (url, init) => { p.fetches.push({ url, ...init }); during(e); return { status: 204 }; };
+    e = events(p);
+    for (let i = 0; i < 3; i++) e.track("a", { s: "x".repeat(40000) }); // two do not fit one batch
+    await e.flush();
+    assert.equal(p.fetches.length, 1);
+    assert.deepEqual(e.queued(), { records: [], batches: [] });
+    assert.equal(p.storage.length, 0);
+  });
+}
+
 test("a page that starts with the switch off clears what an earlier load left", () => {
   const p = page();
   events(p).track("a", {});

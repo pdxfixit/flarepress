@@ -305,6 +305,7 @@ function start(opts) {
       sending = true;
       try {
         for (const b of batches.slice()) {
+          if (!on() || !batches.includes(b)) break; // switched off, or cleared, while an earlier batch was on its way
           let ok = false;
           try {
             const r = await g.fetch(endpoint, {

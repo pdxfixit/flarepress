@@ -12,6 +12,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -312,6 +313,64 @@ class JobTest(JobBase):
         self.run_job('pull')
         self.assertEqual(self.query("SELECT n FROM daily_events WHERE event = 'control.use'"), [(3,)])
         self.assertEqual([o['key'] for o in self.manifest()['delete']], [okey(B2, day='2026-10-17')])
+
+    def test_a_late_upload_never_lowers_the_count_of_a_day_whose_players_are_gone(self):
+        self.run_job('pull')
+        self.run_job('ack')
+        self.seed_next_run()
+        day = "SELECT players FROM daily_players WHERE day = '2026-10-15'"
+        self.assertEqual(self.query(day), [(2,)])
+        c = sqlite3.connect(os.path.join(self.out, 'data.sqlite3'))
+        c.execute('DELETE FROM day_players')   # what the telemetry runner does after a year
+        c.commit()
+        c.close()
+        FakeR2.objects[okey(B3, day='2027-11-02')] = body(record(0, session='s-3', player='p-3', control='pencil'))
+        self.now = datetime.datetime(2027, 11, 2, 9, tzinfo=UTC)
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.query(day), [(2,)])
+
+    def test_a_batch_whose_hash_was_blanked_is_still_counted_once(self):
+        """The telemetry runner blanks a hash after a year: null, or '' where the column was still NOT NULL."""
+        self.run_job('pull')
+        self.run_job('ack')
+        for day, blank in (('2027-11-02', None), ('2027-11-03', '')):
+            with self.subTest(blank=blank):
+                self.out, was = os.path.join(self.dir, 'run-' + day), self.out
+                os.makedirs(self.out)
+                shutil.copy(os.path.join(was, 'data.sqlite3'), self.out)
+                c = sqlite3.connect(os.path.join(self.out, 'data.sqlite3'))
+                c.execute('UPDATE event_batches SET sha256 = ?', (blank,))
+                c.commit()
+                c.close()
+                FakeR2.objects = {okey(B1, day=day): body(record(1, control='pencil', layout='rail'))}
+                self.now = datetime.datetime.strptime(day, '%Y-%m-%d').replace(hour=9, tzinfo=UTC)
+                code, out = self.run_job('pull')
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.query("SELECT n FROM daily_events WHERE event = 'control.use'"), [(3,)])
+                self.assertEqual(self.query('SELECT status FROM event_batches WHERE key = ?', args=(okey(B1, day=day),)),
+                                 [('duplicate',)])
+                self.assertEqual([o['key'] for o in self.manifest()['delete']], [okey(B1, day=day)])
+                self.assertEqual(self.manifest()['left'], [])
+
+    def test_an_archive_whose_hashes_could_not_be_blanked_is_brought_up_to_date(self):
+        self.run_job('pull')
+        self.run_job('ack')
+        self.seed_next_run()
+        new = re.search(r'CREATE TABLE IF NOT EXISTS event_batches .*?\n\);', job.DATA_DDL, re.S).group()
+        old = re.sub(r'sha256   TEXT,', 'sha256   TEXT NOT NULL,', new)
+        self.assertNotEqual(old, new)
+        c = sqlite3.connect(os.path.join(self.out, 'data.sqlite3'))
+        rows = c.execute('SELECT * FROM event_batches ORDER BY key').fetchall()
+        c.executescript('DROP TABLE event_batches;' + old)
+        c.executemany('INSERT INTO event_batches VALUES (%s)' % ', '.join('?' * 12), rows)
+        c.commit()
+        c.close()
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.query('SELECT * FROM event_batches ORDER BY key'), rows)
+        self.assertEqual([c[3] for c in self.query('PRAGMA table_info(event_batches)') if c[1] == 'sha256'], [0])
+        self.assertEqual(self.query("SELECT name FROM sqlite_master WHERE name LIKE '%_old'"), [])
 
     def left_and_gone(self, day):
         """({key: reason} left in the bucket, {key: reason} listed for deletion as rejected) by a pull on that day, and
@@ -830,6 +889,13 @@ class ConverterTest(JobBase):
         self.assertFalse(os.path.exists(os.path.join(self.out, 'raw', 'rejected')), 'its copy was kept already')
         self.assertEqual(self.run_job('ack')[0], 0)
         self.assertEqual(list(FakeR2.objects), [bad])
+
+    def test_an_endless_summary_value_is_cut_in_the_count_and_whole_in_the_event(self):
+        k, data = upload('s-3 5 %s\n' % ('w' * 5000))
+        FakeR2.objects = {k: data}
+        self.run_job('pull')
+        self.assertEqual(self.query('SELECT key FROM daily_events'), [('{"first_run":"%s"}' % ('w' * job.MAX_TEXT),)])
+        self.assertEqual(self.words(), [(0, 'w' * 5000, '2026-10-15')])
 
     def test_ack_without_the_converter_deletes_nothing(self):
         self.run_job('pull')
