@@ -2,11 +2,14 @@
 
 The R2 here is a stand-in: a small S3 server on 127.0.0.1 holding objects in memory. It checks every request's
 signature with events_job.sigv4, answers ListObjectsV2 two objects a page, and counts each call, so the job runs as
-it would against Cloudflare. Stdlib only, Python 3.8+.
+it would against Cloudflare. The job runs in this process, with its clock (events_job.now) at self.now. Stdlib only,
+Python 3.8+.
 """
+import contextlib
 import datetime
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -18,6 +21,7 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from unittest import mock
 from xml.sax.saxutils import escape
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +31,8 @@ import events_job as job  # noqa: E402
 
 KEY_ID, SECRET = 'test-key-id', 'test-secret'
 BUCKET = 'isopix-events'
+UTC = datetime.timezone.utc
+NOW = datetime.datetime(2026, 10, 18, 9, 0, tzinfo=UTC)   # three days after most objects here arrived
 PAGE = 2   # the stand-in's page size, so a listing always pages
 
 # The event list's shapes, as the telemetry repo's events.toml writes them.
@@ -137,7 +143,8 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
         if more:
             xml.append('<NextContinuationToken>%d</NextContinuationToken>' % (start + size))
         for k in page:
-            xml.append('<Contents><Key>%s</Key><Size>%d</Size></Contents>' % (escape(k), len(FakeR2.objects[k])))
+            xml.append('<Contents><Key>%s</Key><Size>%d</Size><LastModified>2026-10-15T06:30:00.000Z</LastModified>'
+                       '</Contents>' % (escape(k), len(FakeR2.objects[k])))
         xml.append('</ListBucketResult>')
         return ''.join(xml).encode()
 
@@ -158,6 +165,7 @@ class JobTest(unittest.TestCase):
 
     def setUp(self):
         FakeR2.objects, FakeR2.calls, FakeR2.fail_with = {}, [], None
+        self.now = NOW
         self.dir = tempfile.mkdtemp(prefix='events-job.')
         self.out = os.path.join(self.dir, 'out')
         self.events = os.path.join(self.dir, 'events.toml')
@@ -189,9 +197,11 @@ class JobTest(unittest.TestCase):
                 argv += ['--events', self.events]
         if '--bucket' not in argv:
             argv += ['--bucket', BUCKET]
-        r = subprocess.run([sys.executable, JOB] + argv, env=self.env(**extra), cwd=ROOT,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-        return r.returncode, r.stdout
+        out = io.StringIO()
+        with mock.patch.object(job, 'now', lambda: self.now), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = job.main([JOB] + argv, self.env(**extra))
+        return code, out.getvalue()
 
     def query(self, sql, db='data.sqlite3', args=()):
         c = sqlite3.connect(os.path.join(self.out, db))
@@ -301,6 +311,99 @@ class JobTest(unittest.TestCase):
         self.assertEqual(self.query("SELECT n FROM daily_events WHERE event = 'control.use'"), [(3,)])
         self.assertEqual([o['key'] for o in self.manifest()['delete']], [okey(B2, day='2026-10-17')])
 
+    def left_and_gone(self, day):
+        """({key: reason} left in the bucket, {key: reason} listed for deletion as rejected) by a pull on that day, and
+        its output. The run's folder starts from the one before, as the runner seeds it."""
+        if os.path.exists(os.path.join(self.out, 'data.sqlite3')):
+            was = self.out
+            self.out = os.path.join(self.dir, 'run-%d' % len(os.listdir(self.dir)))
+            os.makedirs(self.out)
+            shutil.copy(os.path.join(was, 'data.sqlite3'), self.out)
+        self.now = datetime.datetime(2026, *day, tzinfo=UTC)
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        m = self.manifest()
+        return ({o['key']: o['reason'] for o in m['left']},
+                {o['key']: o['reason'] for o in m['delete'] if o['stored'] == 'rejected'}, out)
+
+    def kept(self):
+        """The files of this run's raw/rejected folder, by path under it."""
+        top = os.path.join(self.out, 'raw', 'rejected')
+        return sorted(os.path.relpath(os.path.join(d, f), top) for d, _, files in os.walk(top) for f in files)
+
+    def test_a_rejected_object_goes_30_days_after_it_arrived(self):
+        reused, stray = okey(B1, day='2026-10-16'), 'v1/../stray.txt'
+        FakeR2.objects = {okey(B1): FakeR2.objects[okey(B1)], reused: body(record(9)), stray: b'not a batch',
+                          okey(B3): body(record(3, control='eraser')) + b'not json\n', okey(B4): b'\xff\xfe\n'}
+        left, gone, out = self.left_and_gone((10, 18))
+        self.assertEqual((sorted(left), gone), (sorted([reused, stray, okey(B3), okey(B4)]), {}))
+        self.assertEqual(self.kept(), sorted([reused, okey(B3), okey(B4),
+                                              'unnamed/' + hashlib.sha256(stray.encode()).hexdigest()]),
+                         'each is copied once, and a name the Worker never writes makes no path')
+        self.assertEqual(self.query("SELECT player, received FROM events WHERE seq = 3", 'events.sqlite3'),
+                         [('p-1', '2026-10-15')], 'the good line is stored')
+        self.run_job('ack')
+        self.assertEqual(sorted(FakeR2.objects), sorted([reused, stray, okey(B3), okey(B4)]))
+
+        left, gone, out = self.left_and_gone((11, 13))   # 29 days on
+        self.assertEqual((len(left), gone, self.kept()), (4, {}, []), 'still there, named, and copied no second time')
+        self.assertIn('left %s: 1 bad line' % okey(B3), out)
+
+        left, gone, out = self.left_and_gone((11, 14))   # 30 days on: the 15th's go, by the name or the bucket's date
+        self.assertEqual((sorted(left), sorted(gone)), ([reused], sorted([stray, okey(B3), okey(B4)])))
+        for k in gone:
+            self.assertIn('rejected and past 30 days, so it goes with this run\'s ack: %s: ' % k, out)
+        self.assertEqual(self.kept(), [], 'the bytes are those of the first read, so no new copy')
+        self.assertEqual(len(FakeR2.objects), 4, 'pull deletes nothing')
+        code, out = self.run_job('ack')
+        self.assertEqual((code, sorted(FakeR2.objects)), (0, [reused]), out)
+        self.left_and_gone((11, 15))
+        self.run_job('ack')
+        self.assertEqual(FakeR2.objects, {})
+        self.assertEqual(self.query("SELECT n FROM daily_events WHERE event = 'control.use' ORDER BY n"), [(1,), (2,)],
+                         'nothing was counted twice on the way')
+
+    def test_a_rejected_object_first_read_late_is_copied_and_goes_the_same_run(self):
+        FakeR2.objects = {okey(B3): body(record(3)) + b'not json\n'}
+        left, gone, out = self.left_and_gone((12, 29))
+        self.assertEqual((left, list(gone), self.kept()), ({}, [okey(B3)], [okey(B3)]))
+        self.assertEqual(self.query('SELECT COUNT(*) FROM events', 'events.sqlite3'), [(1,)])
+
+    def test_a_rejected_object_that_changed_since_is_copied_before_it_goes(self):
+        FakeR2.objects = {okey(B3): b'not json\n'}
+        self.left_and_gone((10, 18))
+        FakeR2.objects[okey(B3)] = b'not json either\n'
+        self.assertEqual(self.kept(), [okey(B3)])
+        _, gone, _ = self.left_and_gone((11, 20))
+        self.assertIn('other bytes than when it was first read', gone[okey(B3)])
+        with open(os.path.join(self.out, 'raw', 'rejected', *okey(B3).split('/')), 'rb') as f:
+            self.assertEqual(f.read(), b'not json either\n')
+
+    def test_an_upload_no_database_takes_is_rejected_not_a_failed_run_every_day(self):
+        half = body(record(0)).replace(b'"canvas"', b'"\\ud83d"')   # half an emoji: JSON, but not UTF-8
+        deep = body(record(1)).replace(b'"details": {}', b'"details": {"a": ' + b'[' * 30000 + b']' * 30000 + b'}')
+        FakeR2.objects = {okey(B3): half + body(dict(record(2), seq=2 ** 63)) + deep + body(record(3))}
+        left, _, out = self.left_and_gone((10, 18))
+        self.assertIn('3 bad lines (line 1: text that cannot be stored; line 2: bad seq; line 3: not JSON', left[okey(B3)])
+        self.assertEqual(self.query('SELECT seq FROM events', 'events.sqlite3'), [(3,)])
+
+    def test_a_player_on_a_device_whose_clock_is_ahead_is_filed_the_day_the_upload_arrived(self):
+        far = 253402300799999   # the last ms of the year 9999
+        day = 86400000
+        FakeR2.objects = {okey(B3): body(record(0, player='p-far', at=far), record(1, player='p-next', at=1792022400000 + day),
+                                         record(2, player='p-same', at=1792022400000 + day - 1),
+                                         record(3, player='p-past', at=1792022400000 - 400 * day))}
+        self.assertEqual(self.run_job('pull')[0], 0)
+        self.assertEqual(self.query('SELECT player, day FROM day_players ORDER BY day, player'),
+                         [('p-past', '2025-09-10'), ('p-far', '2026-10-15'), ('p-next', '2026-10-15'),
+                          ('p-same', '2026-10-15')])
+        self.assertEqual(self.query('SELECT day, players FROM daily_players ORDER BY day'),
+                         [('2025-09-10', 1), ('2026-10-15', 3)])
+        self.assertEqual(self.query('SELECT at, received FROM events WHERE seq < 2 ORDER BY seq', 'events.sqlite3'),
+                         [(far, '2026-10-15'), (1792022400000 + day, '2026-10-15')], "the event keeps its device's time")
+        self.assertEqual(self.query('SELECT day FROM daily_events ORDER BY day'),
+                         [('2025-09-10',), ('2026-10-15',), ('2026-10-16',), ('9999-12-31',)])
+
     def test_a_batch_id_reused_with_other_bytes_is_left(self):
         FakeR2.objects[okey(B1, day='2026-10-16')] = body(record(9))
         self.run_job('pull')
@@ -316,77 +419,33 @@ class JobTest(unittest.TestCase):
 
     def test_bad_lines_are_not_stored_and_their_object_is_left(self):
         bad = dict(record(5), extra=1)
-        recent = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)).strftime('%Y-%m-%d')
-        b3, b4 = okey(B3, recent), okey(B4, recent)
         lines = body(record(3, control='eraser', group='tools', layout='rail', input='pen')) + b'not json\n' + body(bad)
         lines += body(dict(record(6), app='noodlepads'), dict(record(7), seq=-1), dict(record(8), seq=True),
                       dict(record(9), tz=2000), dict(record(10), details=[]), dict(record(11), platform='android'))
-        FakeR2.objects[b3] = lines
-        FakeR2.objects[b4] = b'\xff\xfe not utf-8\n'
+        FakeR2.objects[okey(B3)] = lines
+        FakeR2.objects[okey(B4)] = b'\xff\xfe not utf-8\n'
         FakeR2.objects['v1/stray.txt'] = b'not a batch'
         code, out = self.run_job('pull')
         self.assertEqual(code, 0, out)
         m = self.manifest()
         reasons = {o['key']: o['reason'] for o in m['left']}
-        self.assertIn('8 bad lines', reasons[b3])
-        self.assertIn('line 2: not JSON', reasons[b3])
-        self.assertIn('unknown columns extra', reasons[b3])
-        self.assertIn('not UTF-8', reasons[b4])
+        self.assertIn('8 bad lines', reasons[okey(B3)])
+        self.assertIn('line 2: not JSON', reasons[okey(B3)])
+        self.assertIn('unknown columns extra', reasons[okey(B3)])
+        self.assertIn('not UTF-8', reasons[okey(B4)])
         self.assertIn('not named', reasons['v1/stray.txt'])
-        self.assertNotIn(b3, [o['key'] for o in m['delete']])
-        self.assertTrue(os.path.exists(os.path.join(self.out, 'raw', 'rejected', *b3.split('/'))))
+        self.assertNotIn(okey(B3), [o['key'] for o in m['delete']])
+        self.assertTrue(os.path.exists(os.path.join(self.out, 'raw', 'rejected', *okey(B3).split('/'))))
         self.assertEqual(self.query("SELECT details FROM events WHERE seq = 3", 'events.sqlite3'),
                          [('{"control":"eraser","group":"tools","input":"pen","layout":"rail"}',)],
                          'the good line of a rejected object is stored')
         self.run_job('ack')
-        self.assertIn(b3, FakeR2.objects, 'ack leaves a recent rejected object')
+        self.assertIn(okey(B3), FakeR2.objects, 'ack never deletes an object left')
         self.seed_next_run()
         FakeR2.calls = []
         self.run_job('pull')
-        self.assertNotIn(('GET', b3), FakeR2.calls, 'not read again')
-        self.assertIn(b3, [o['key'] for o in self.manifest()['left']], 'and still left')
-
-    def pull_at(self, when):
-        """A pull in this process, with the job's clock at `when`."""
-        old = job.now
-        job.now = lambda: when
-        try:
-            return job.main(['events_job.py', 'pull', '--app', 'isopix', '--bucket', BUCKET, '--events', self.events],
-                            self.env())
-        finally:
-            job.now = old
-
-    def test_a_rejected_object_is_deleted_after_30_days(self):
-        other = okey(B1, day='2026-10-16')   # rejected for its batch id, a day younger
-        FakeR2.objects = {okey(B1): body(record(0)), okey(B3): b'not json\n', other: body(record(9)),
-                          'v1/stray.txt': b'not a batch'}
-        utc = datetime.timezone.utc
-        self.assertEqual(self.pull_at(datetime.datetime(2026, 10, 16, 12, tzinfo=utc)), 0)
-        self.assertEqual(self.run_job('ack')[0], 0)
-        self.assertEqual(sorted(FakeR2.objects), sorted([okey(B3), other, 'v1/stray.txt']))
-        self.seed_next_run()
-
-        self.assertEqual(self.pull_at(datetime.datetime(2026, 11, 13, 23, 59, tzinfo=utc)), 0)
-        self.assertEqual(self.manifest()['delete'], [], 'day 29: still kept')
-
-        FakeR2.calls = []
-        self.assertEqual(self.pull_at(datetime.datetime(2026, 11, 14, tzinfo=utc)), 0)
-        self.assertEqual([o['key'] for o in self.manifest()['delete']], [okey(B3)])
-        self.assertNotIn(('GET', okey(B3)), FakeR2.calls)
-        self.assertIn(okey(B3), FakeR2.objects, 'pull itself deletes nothing')
-        self.assertEqual(self.run_job('ack')[0], 0)
-        self.assertEqual(sorted(FakeR2.objects), sorted([other, 'v1/stray.txt']))
-
-    def test_an_old_object_first_read_late_is_stored_before_it_goes(self):
-        FakeR2.objects = {okey(B3): body(record(3)) + b'not json\n'}
-        late = datetime.datetime(2026, 12, 25, tzinfo=datetime.timezone.utc)
-        self.assertEqual(self.pull_at(late), 0)
-        self.assertEqual(self.manifest()['delete'], [], 'the run that first reads it keeps it')
-        self.assertEqual(self.query('SELECT COUNT(*) FROM events', 'events.sqlite3'), [(1,)])
-        self.assertTrue(os.path.exists(os.path.join(self.out, 'raw', 'rejected', *okey(B3).split('/'))))
-        self.seed_next_run()
-        self.assertEqual(self.pull_at(late), 0)
-        self.assertEqual([o['key'] for o in self.manifest()['delete']], [okey(B3)])
+        self.assertNotIn(('GET', okey(B3)), FakeR2.calls, 'not read again')
+        self.assertIn(okey(B3), [o['key'] for o in self.manifest()['left']], 'and still left')
 
     def test_a_short_download_is_left(self):
         class Short(FakeR2):
@@ -402,6 +461,13 @@ class JobTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.manifest()['left']), 2)
         self.assertIn('the listing said', self.manifest()['left'][0]['reason'])
+        self.assertEqual((self.kept(), self.query('SELECT COUNT(*) FROM event_batches')), ([], [(2,)]),
+                         'recorded, so it takes no new object\'s place')
+        self.seed_next_run()
+        code, out = self.run_job('pull')
+        self.assertEqual((code, self.manifest()['left'], len(self.manifest()['delete'])), (0, [], 2), out)
+        self.assertEqual(self.query('SELECT DISTINCT status FROM event_batches'), [('stored',)], 'read again, and stored')
+        self.assertEqual(self.query('SELECT COUNT(*) FROM events', 'events.sqlite3'), [(5,)])
 
     def test_events_and_keys_the_list_lacks_are_stored_and_named(self):
         FakeR2.objects[okey(B3)] = body(record(0, 'isopix.secret_tool', session='s-9'),
@@ -433,7 +499,13 @@ class JobTest(unittest.TestCase):
 
     def test_ack_refuses_a_manifest_naming_other_keys_or_another_bucket(self):
         os.makedirs(self.out)
+        rejected = {'key': 'v1/anything', 'stored': 'rejected', 'arrived': '2026-09-18'}   # 30 days old: this one may go
+        self.assertTrue(job.may_delete(rejected))
         for manifest in ({'bucket': BUCKET, 'delete': [{'key': 'v1/anything'}]},
+                         {'bucket': BUCKET, 'delete': [dict(rejected, arrived='2026-09-19')]},
+                         {'bucket': BUCKET, 'delete': [dict(rejected, arrived='')]},
+                         {'bucket': BUCKET, 'delete': [dict(rejected, stored='earlier run')]},
+                         {'bucket': BUCKET, 'delete': [dict(rejected, key='runs/anything')]},
                          {'bucket': 'other-events', 'delete': []},
                          {'bucket': BUCKET, 'delete': ['v1/2026-10-15/%s.jsonl' % B1]}):
             with open(os.path.join(self.out, 'manifest.json'), 'w') as f:
@@ -461,12 +533,84 @@ class JobTest(unittest.TestCase):
         job.MAX_OBJECTS = 1
         try:
             env = self.env()
-            code = job.main(['events_job.py', 'pull', '--app', 'isopix', '--bucket', BUCKET, '--events', self.events],
-                            env)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = job.main(['events_job.py', 'pull', '--app', 'isopix', '--bucket', BUCKET,
+                                 '--events', self.events], env)
         finally:
             job.MAX_OBJECTS = old
         self.assertEqual(code, 0)
         self.assertEqual(len(self.manifest()['delete']), 1)
+
+    def test_rejected_objects_never_take_a_new_ones_place(self):
+        """A run once read the bucket's first 1000 names: that many rejected ones hid every later upload for 30 days."""
+        bad = [okey(b) for b in (B1, B2, B3)]
+        FakeR2.objects = {k: b'junk\n' for k in bad}
+        with mock.patch.object(job, 'MAX_OBJECTS', 3):
+            self.assertEqual(len(self.left_and_gone((10, 18))[0]), 3)
+        new = okey(B4, '2026-10-19')
+        FakeR2.objects[new] = body(record(0))
+        FakeR2.calls = []
+        with mock.patch.object(job, 'MAX_OBJECTS', 1):
+            left, _, _ = self.left_and_gone((10, 19))
+        self.assertEqual([k for _, k in FakeR2.calls if k != 'list'], [new], 'only the new one is read')
+        self.assertEqual((sorted(left), [o['key'] for o in self.manifest()['delete']]), (bad, [new]))
+        # Their last looks have an allowance of their own: a new object is read all the same, and none goes unread.
+        later = okey(B4[:-1] + '9', '2026-11-14')
+        FakeR2.objects[later] = body(record(1))
+        FakeR2.calls = []
+        with mock.patch.object(job, 'MAX_OBJECTS', 1):
+            left, gone, _ = self.left_and_gone((11, 14))
+        self.assertEqual([k for _, k in FakeR2.calls if k != 'list'], [later, bad[0]])
+        self.assertEqual((sorted(left), list(gone)), (bad[1:], bad[:1]))
+
+    def test_objects_that_download_short_never_take_a_new_ones_place(self):
+        short = [okey(b) for b in (B1, B2)]
+        new = okey(B3, '2026-10-19')
+
+        class Short(FakeR2):
+            def listing(self, query):
+                xml = super().listing(query).decode()
+                for k in short:
+                    xml = xml.replace('<Key>%s</Key><Size>' % k, '<Key>%s</Key><Size>9' % k)
+                return xml.encode()
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Short)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch.object(self, 'endpoint', 'http://127.0.0.1:%d' % server.server_address[1]):
+            self.assertEqual(sorted(self.left_and_gone((10, 18))[0]), short)
+            FakeR2.objects[new] = body(record(9))
+            FakeR2.calls = []
+            with mock.patch.object(job, 'MAX_OBJECTS', 1):
+                left, _, _ = self.left_and_gone((10, 19))
+            self.assertEqual([k for _, k in FakeR2.calls if k != 'list'], [new, short[0]], 'the new one first')
+            self.assertEqual(sorted(left), short)
+            left, gone, _ = self.left_and_gone((11, 14))
+        self.assertEqual((left, sorted(gone), self.kept()), ({}, short, short), 'copied, and gone after 30 days')
+
+    def test_the_listing_is_bounded_and_says_so(self):
+        for n in range(5):
+            FakeR2.objects['v1/stray-%d' % n] = b'x'
+        with mock.patch.object(job, 'MAX_PAGES', 2):
+            code, out = self.run_job('pull')
+        self.assertEqual((code, FakeR2.calls.count(('GET', 'list'))), (0, 2), out)
+        self.assertIn('stopped listing at 4 names', out)
+
+    def test_numbers_in_details_never_stop_a_run_or_a_later_step(self):
+        """No column holds a details number: it stays JSON text, which JSON readers and SQL both take."""
+        big = {'control': 2 ** 64, 'layout': -10 ** 4000, 'input': [2 ** 63, 1.5]}
+        lines = body(record(0, **big)) + body(record(1, control='x')).replace(b'"x"', b'NaN')
+        lines += body(record(2, control='x')).replace(b'"x"', b'1e999')
+        lines += body(record(3, control='x')).replace(b'"x"', b'9' * 5000)
+        FakeR2.objects = {okey(B3): lines}
+        left, _, _ = self.left_and_gone((10, 18))
+        self.assertIn('line 2: a number that cannot be stored; line 3: a number that cannot be stored', left[okey(B3)])
+        (details,), = self.query('SELECT details FROM events WHERE seq = 0', 'events.sqlite3')
+        self.assertEqual(json.loads(details), big)
+        self.assertEqual(self.query("SELECT json_extract(details, '$.control') FROM events WHERE seq = 0", 'events.sqlite3'),
+                         [(2.0 ** 64,)])
+        self.assertEqual(self.query("SELECT json_extract(key, '$.control') FROM daily_events WHERE key LIKE '%18446744073709551616%'"),
+                         [(2.0 ** 64,)], 'the stats page reads its keys this way')
 
     def test_unreachable_exits_75(self):
         s = socket.socket()
