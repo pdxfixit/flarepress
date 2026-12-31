@@ -82,7 +82,8 @@ screen side and a coarse pointer: `phone` under 600 px, `tablet`, or `desktop`).
 `session` (random per page load), `seq`, `at` (UTC ms) and `tz` (minutes east of UTC). Records queue in memory and
 `localStorage`; batches go every 5 minutes while shown, and by beacon when the page is hidden or on `pagehide`. A batch
 is dropped only after a 2xx. A page that closed with records queued is sent by the app's next page load. While
-`enabled()` is false nothing is recorded or sent, and queued records are cleared. Register the app's own
+`enabled()` is false nothing is recorded or sent, and queued records are cleared; it is checked again before each
+batch, so only a request already on its way finishes. Register the app's own
 `visibilitychange` listener before `init`, so its `app.background` record rides the beacon.
 
 **A native app** posts the same batches to the standalone Worker with an `X-Events-Key` header equal to its
