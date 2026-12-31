@@ -152,7 +152,7 @@ class FakeR2(http.server.BaseHTTPRequestHandler):
     do_GET = do_DELETE = route
 
 
-class JobTest(unittest.TestCase):
+class JobBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FakeR2)
@@ -222,6 +222,8 @@ class JobTest(unittest.TestCase):
         shutil.copy(os.path.join(self.out, 'data.sqlite3'), os.path.join(seeded, 'data.sqlite3'))
         self.out = seeded
 
+
+class JobTest(JobBase):
     def test_pull_writes_events_summaries_players_raw_and_a_manifest(self):
         code, out = self.run_job('pull')
         self.assertEqual(code, 0, out)
@@ -736,6 +738,202 @@ class JobTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2, (argv, r.stdout))
 
 
+# A converter as an app writes one: uploads are lines of "session at word", and a session runs on across uploads.
+CONVERTER = """
+import hashlib, re
+KEY = re.compile(r'^v1/(?P<day>\\d{4}-\\d{2}-\\d{2})/(?P<app>phone|watch)-(?P<batch>[0-9a-f]{32})[.]log$')
+FIX = False
+
+def check(name, data):
+    if hashlib.md5(data).hexdigest() != KEY.match(name).group('batch') and not FIX:
+        return 'the bytes do not match the name'
+
+def convert(uploads, db):
+    db.execute('CREATE TABLE IF NOT EXISTS sessions (session TEXT PRIMARY KEY, next INTEGER NOT NULL)')
+    for u in sorted(uploads, key=lambda u: int(u.data.split()[1])):
+        for line in u.data.decode().splitlines():
+            session, at, word = line.split(' ')
+            row = db.execute('SELECT next FROM sessions WHERE session = ?', (session,)).fetchone()
+            seq = row[0] if row else 0
+            db.execute('INSERT OR REPLACE INTO sessions VALUES (?, ?)', (session, seq + 1))
+            yield u.key, {'app': 'orbit', 'platform': 'android', 'form': KEY.match(u.key).group('app'),
+                          'version': '1', 'player': 'p-1', 'session': session, 'seq': seq, 'at': int(at), 'tz': None,
+                          'event': 'app.open', 'screen': None,
+                          'details': {'first_run': word, '_raw': u.modified}}
+
+def carry(db):
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'batches'").fetchone():
+        yield from db.execute('SELECT key, batch, day, bytes, sha256, reason FROM batches')
+"""
+AT = 1792022400000   # 2026-10-15 00:00 UTC
+
+
+def upload(text, app='watch', day='2026-10-15'):
+    data = text.encode()
+    return 'v1/%s/%s-%s.log' % (day, app, hashlib.md5(data).hexdigest()), data
+
+
+class ConverterTest(JobBase):
+    """--converter: an app's own upload format, through the same job."""
+
+    def setUp(self):
+        super().setUp()
+        self.converter = os.path.join(self.dir, 'converter.py')
+        self.write(CONVERTER)
+        self.late, late = upload('s-1 %d c\n' % (AT + 2))   # the same session's second upload
+        self.early, early = upload('s-1 0 a\ns-1 %d b\n' % (AT + 1), day='2026-10-16')
+        FakeR2.objects = {self.late: late, self.early: early}
+
+    def write(self, text):
+        with open(self.converter, 'w') as f:
+            f.write(text)
+
+    def run_job(self, *args, **extra):
+        args = list(args) + ['--converter', self.converter]
+        if args[0] == 'pull':
+            args += ['--app', 'orbit', '--events', self.events]
+        args += ['--bucket', BUCKET]
+        out = io.StringIO()
+        with mock.patch.object(job, 'now', lambda: self.now), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = job.main([JOB] + args, self.env(**extra))
+        return code, out.getvalue()
+
+    def words(self):
+        return [(seq, json.loads(d)['first_run'], received) for seq, d, received in self.query(
+            'SELECT seq, details, received FROM events ORDER BY session, seq', 'events.sqlite3')]
+
+    def total(self):
+        return self.query('SELECT COALESCE(SUM(n), 0) FROM daily_events')[0][0]
+
+    def test_a_session_across_uploads_is_converted_in_one_call_and_in_time_order(self):
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.words(), [(0, 'a', '2026-10-16'), (1, 'b', '2026-10-16'), (2, 'c', '2026-10-15')])
+        self.assertEqual(self.query('SELECT at, tz FROM events WHERE seq = 0', 'events.sqlite3'), [(0, None)])
+        self.assertEqual(self.query('SELECT key, lines, good, added, bad, status FROM event_batches ORDER BY key'),
+                         [(self.late, 1, 1, 1, 0, 'stored'), (self.early, 2, 2, 2, 0, 'stored')])
+        self.assertEqual(self.query('SELECT day, players FROM daily_players ORDER BY day'),
+                         [('1970-01-01', 1), ('2026-10-15', 1)])
+        self.assertNotIn('_raw', out, 'a key of the converter\'s own is not an unlisted one')
+        self.assertIn('2026-10-15T06:30', self.query('SELECT details FROM events', 'events.sqlite3')[0][0])
+        self.assertTrue(os.path.exists(os.path.join(self.out, 'raw', *self.late.split('/'))))
+        self.assertEqual(self.run_job('ack')[0], 0)
+        self.assertEqual(FakeR2.objects, {})
+
+        self.seed_next_run()   # the session goes on in a later run
+        more, data = upload('s-1 %d d\n' % (AT + 3))
+        FakeR2.objects = {more: data}
+        self.run_job('pull')
+        self.assertEqual((self.words(), self.total()), ([(3, 'd', '2026-10-15')], 4))
+
+    def test_a_repull_and_a_copy_convert_nothing_twice(self):
+        copy = self.late.replace('2026-10-15', '2026-10-17')
+        FakeR2.objects[copy] = FakeR2.objects[self.late]
+        self.run_job('pull')
+        self.assertEqual(self.total(), 3)
+        self.seed_next_run()
+        code, out = self.run_job('pull')
+        self.assertEqual((code, self.total(), self.words()), (0, 3, []), out)
+        self.assertEqual(len(self.manifest()['delete']), 3)
+
+    def test_an_upload_the_converter_refuses_waits_30_days_and_never_holds_its_batch_id(self):
+        good = FakeR2.objects[self.late]
+        FakeR2.objects[self.late] = b's-1 1 x\n'   # damaged on the way
+        retry = self.late.replace('2026-10-15', '2026-10-17')
+        self.run_job('pull')
+        self.assertEqual((self.total(), [o['key'] for o in self.manifest()['left']]), (2, [self.late]))
+        rejected = os.path.join('raw', 'rejected', *self.late.split('/'))
+        self.assertTrue(os.path.exists(os.path.join(self.out, rejected)))
+        self.run_job('ack')
+        self.assertEqual(list(FakeR2.objects), [self.late])
+
+        self.seed_next_run()
+        FakeR2.objects[retry] = good   # the device sends it again whole
+        self.run_job('pull')
+        self.assertEqual(self.words(), [(2, 'c', '2026-10-17')])
+        self.assertFalse(os.path.exists(os.path.join(self.out, rejected)), 'the same bytes are copied once')
+        self.run_job('ack')
+
+        self.now = datetime.datetime(2026, 11, 14, 9, 0, tzinfo=UTC)
+        code, out = self.run_job('pull')
+        self.assertIn('rejected and past 30 days', out)
+        self.run_job('ack')
+        self.assertEqual((FakeR2.objects, self.total()), ({}, 3))
+
+    def test_a_corrected_converter_takes_an_upload_it_refused(self):
+        wrong = 'v1/2026-10-15/watch-%s.log' % ('0' * 32)
+        FakeR2.objects = {wrong: b's-9 5 x\n'}
+        self.run_job('pull')
+        self.assertEqual(self.total(), 0)
+        self.write(CONVERTER.replace('FIX = False', 'FIX = True'))
+        self.run_job('pull')
+        self.assertEqual((self.total(), self.manifest()['left']), (1, []))
+
+    def test_a_bad_event_rejects_its_upload_and_the_good_ones_are_counted_once(self):
+        k, data = upload('s-2 5 a\ns-2 %d b\ns-2 7 c\n' % job.MAX_AT)
+        FakeR2.objects = {k: data}
+        for _ in range(2):
+            code, out = self.run_job('pull')
+            self.assertEqual(code, 0, out)
+            self.assertIn('1 bad event (event 2: bad at)', self.manifest()['left'][0]['reason'])
+            self.assertEqual(self.total(), 2)
+
+    def test_uploads_the_apps_own_job_stored_are_carried_and_not_counted_again(self):
+        os.makedirs(self.out)
+        gone, _ = upload('s-0 1 z\n')
+        bad = 'v1/2026-10-15/watch-%s.log' % ('0' * 32)
+        FakeR2.objects[bad] = b'junk'
+        c = sqlite3.connect(os.path.join(self.out, 'data.sqlite3'))
+        with c:
+            c.execute('CREATE TABLE batches (key TEXT PRIMARY KEY, batch, day, bytes, sha256, reason)')
+            for k, day, data, why in ((self.late, '2026-10-15', FakeR2.objects[self.late], None),
+                                      (gone, '2026-10-15', b's-0 1 z\n', None), (bad, '2026-10-15', b'junk', 'junk')):
+                c.execute('INSERT INTO batches VALUES (?, ?, ?, ?, ?, ?)',
+                          (k, k[-36:-4], day, len(data), hashlib.sha256(data).hexdigest(), why))
+        c.close()
+        copy = self.late.replace('2026-10-15', '2026-10-17')   # one still in the bucket, and one sent again
+        FakeR2.objects[copy] = FakeR2.objects[self.late]
+        for _ in range(2):
+            code, out = self.run_job('pull')
+            self.assertEqual((code, self.total()), (0, 2), out)
+        self.assertEqual(self.query('SELECT COUNT(*) FROM event_batches'), [(5,)])
+        self.assertFalse(os.path.exists(os.path.join(self.out, 'raw', 'rejected')), 'its copy was kept already')
+        self.assertEqual(self.run_job('ack')[0], 0)
+        self.assertEqual(list(FakeR2.objects), [bad])
+
+    def test_a_converters_reason_no_database_takes_never_stops_the_run(self):
+        self.write(CONVERTER.replace("return 'the bytes do not match the name'", "return 'x' * 500 + chr(0xd83d)"))
+        FakeR2.objects = {'v1/2026-10-15/watch-%s.log' % ('0' * 32): b'junk'}
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.manifest()['left'][0]['reason'], 'x' * job.MAX_TEXT + '…')
+
+    def test_an_endless_summary_value_is_cut_in_the_count_and_whole_in_the_event(self):
+        k, data = upload('s-3 5 %s\n' % ('w' * 5000))
+        FakeR2.objects = {k: data}
+        self.run_job('pull')
+        self.assertEqual(self.query('SELECT key FROM daily_events'), [('{"first_run":"%s"}' % ('w' * job.MAX_TEXT),)])
+        self.assertEqual(self.words(), [(0, 'w' * 5000, '2026-10-15')])
+
+    def test_ack_without_the_converter_deletes_nothing(self):
+        self.run_job('pull')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = job.main([JOB, 'ack', '--bucket', BUCKET], self.env())
+        self.assertEqual((code, len(FakeR2.objects)), (1, 2), out.getvalue())
+
+    def test_a_converter_missing_a_part_fails(self):
+        for text, why in (('import re\nKEY = re.compile("x")', 'groups day and batch'),
+                          (CONVERTER.replace('def convert', 'def other'), 'has no convert()')):
+            self.write(text)
+            code, out = self.run_job('pull')
+            self.assertEqual(code, 1)
+            self.assertIn(why, out)
+        os.remove(self.converter)
+        self.assertIn('no converter at', self.run_job('pull')[1])
+
+
 class FormatTest(unittest.TestCase):
     def test_aws_published_get_object_example(self):
         # "Example: GET Object" from AWS's Signature Version 4 header-auth docs.
@@ -762,6 +960,9 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(job.check(r, 'isopix'), 'no tz')
         self.assertEqual(job.check(dict(record(0), at=0, form='car', session=''), 'isopix'), 'bad form, session, at')
         self.assertEqual(job.check(dict(record(0), version='v' * 201), 'isopix'), 'bad version')
+        unsaid = dict(record(0), at=0, tz=None)
+        self.assertEqual(job.check(unsaid, 'isopix'), 'bad at, tz')
+        self.assertIsNone(job.check(unsaid, 'isopix', converted=True))
 
     def test_the_check_takes_a_ci_report(self):
         sys.path.insert(0, os.path.join(ROOT, 'tools'))

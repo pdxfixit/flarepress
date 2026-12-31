@@ -13,6 +13,7 @@ Its runner runs this repo's jobs, and its ingest Worker runs a vendored copy of 
 | `events/events-worker.js` | vendors it in `worker/vendor/` (`just vendor-events`) |
 | the wire: `events/events-client.js`, the record's columns, headers, object names | defines it in `docs/standard.md` §3 and §6, and reads feedback by its object name (`SUGGEST_KEY`) |
 | `tools/events_job.py`: arguments, environment, tables, id columns, manifest, exit codes | lists the jobs and their id columns in `telemetry.toml` |
+| the converter's contract ([events.md](events.md), "A converter") | runs an app's converter with it: the app whose `run` names `--converter` hears too |
 | `tools/harvest.py`: arguments, `harvest.conf` keys, tables, exit codes | runs it for app sites and zone traffic |
 | `tools/ci_report.py`, `ci/action.yml`: the `ci.run` record | lists it in `events.toml` and shows it on the stats page |
 
