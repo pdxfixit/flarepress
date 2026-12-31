@@ -39,7 +39,8 @@ arrival day when the device's date is later, so the runner's one-year rule for i
 for a date that is years away; `events.received` tells the rule the same for the events.
 
 Duplicates. The client sends a batch again with the same id until it gets a 2xx, and a retry across midnight UTC lands
-under the next day's name. A batch id already stored is not counted again; the copy is deleted when its bytes match.
+under the next day's name. A batch id already stored is not counted again; the copy is deleted when its bytes match,
+or when the first one's hash was blanked: it was made with player codes in it, so the runner may drop it after a year.
 Within a run, an event key seen twice is stored and counted once.
 
 Environment: TELEMETRY_OUT; R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (an R2 token, Object Read & Write on this
@@ -137,7 +138,7 @@ CREATE TABLE IF NOT EXISTS event_batches (
     batch    TEXT NOT NULL,      -- its batch id (X-Batch); '' when it is not named as the Worker names objects
     day      TEXT NOT NULL,      -- the day it arrived: the one in its name, else the bucket's last-modified date
     bytes    INTEGER NOT NULL,
-    sha256   TEXT NOT NULL,
+    sha256   TEXT,               -- of its bytes, player codes included, so the runner may blank it
     lines    INTEGER NOT NULL,
     good     INTEGER NOT NULL,   -- lines that passed the check
     added    INTEGER NOT NULL,   -- events stored and counted from it
@@ -626,6 +627,7 @@ def pull(env, app, bucket, events_path):
     events_db = sqlite3.connect(os.path.join(out, 'events.sqlite3'))
     try:
         data_db.executescript(DATA_DDL)
+        let_hashes_go(data_db)
         events_db.executescript(EVENTS_DDL)
         manifest = run_pull(r2, out, app, bucket, listed, platform, data_db, events_db)
     finally:
@@ -637,6 +639,13 @@ def pull(env, app, bucket, events_path):
         f.write('\n')
     os.replace(tmp, os.path.join(out, 'manifest.json'))
     return 0
+
+
+def let_hashes_go(db):
+    """An archive made when event_batches.sha256 was NOT NULL gets today's table, rows unchanged."""
+    if any(c[1] == 'sha256' and c[3] for c in db.execute('PRAGMA table_info(event_batches)')):
+        db.executescript('BEGIN; ALTER TABLE event_batches RENAME TO event_batches_old;' + DATA_DDL +
+                         'INSERT INTO event_batches SELECT * FROM event_batches_old; DROP TABLE event_batches_old; COMMIT;')
 
 
 def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
@@ -701,7 +710,7 @@ def run_pull(r2, out, app, bucket, listed, platform, data_db, events_db):
                 keep(out, 'raw/rejected', key, data)
             reject(key, day, len(data), sha, reason)
             continue
-        if not m or (batch in by_batch and by_batch[batch][1] != sha):
+        if not m or (batch in by_batch and (by_batch[batch][1] or sha) != sha):
             reason = ('batch id of %s, with other bytes' % by_batch[batch][0] if m
                       else 'not named as the Worker names objects')
             with data_db:

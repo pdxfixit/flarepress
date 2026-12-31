@@ -113,7 +113,8 @@ arrived), adds counts to `daily_events` (keyed by
 day, app, platform, form, version, event, and `key`: a sorted JSON object of the event's `summary` keys from
 `events.toml`, null when absent), adds to `day_players` and recounts `daily_players`, all in `data.sqlite3`,
 keeps each object under `raw/` and writes `manifest.json`. `event_batches` in `data.sqlite3` has one row per
-object, so a batch id is counted once, however many times or days it arrived. An event or details key that
+object, so a batch id is counted once, however many times or days it arrived. Its `sha256` was made
+with player codes in it, so the telemetry runner may set it to null after a year; the batch id still counts once. An event or details key that
 `events.toml` lacks is stored, counted and named in the output. A `screen.view` with no `to` gets the
 record's `screen` as its `to`: the app has already moved when it sends one. `ack` deletes exactly the manifest's `delete`
 keys. Exit 0, 75 when R2 does not answer, 1 on any other failure. `--events` defaults to
