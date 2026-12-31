@@ -64,7 +64,7 @@ apps = ["isopix"]
 skip = { orbit = "no toolbar", other = "x" }
 
 [events."screen.view"]
-details = ["from"]
+details = ["from", "to"]
 summary = []
 apps = ["isopix"]
 '''
@@ -480,6 +480,21 @@ class JobTest(unittest.TestCase):
         self.assertEqual(self.query("SELECT key, n FROM daily_events WHERE event = 'isopix.secret_tool'"), [('{}', 1)])
         self.assertEqual(self.query("SELECT key FROM daily_events WHERE event = 'control.use' AND n = 1"),
                          [('{"control":"x","layout":null}',)], 'an absent summary key counts as null')
+
+    def test_a_screen_view_without_to_is_counted_by_the_screen_it_was_sent_from(self):
+        with open(self.events, 'w') as f:
+            f.write(EVENTS_TOML.replace('details = ["from", "to"]\nsummary = []', 'details = ["from", "to"]\nsummary = ["to"]'))
+        FakeR2.objects = {okey(B3): body(
+            record(0, 'screen.view', **{'from': 'home'}),                     # Isopix, Orbit: on the new screen already
+            record(1, 'screen.view', **{'from': 'home', 'to': 'settings'}),   # Noodle Pads: its own `to` stands
+            dict(record(2, 'screen.view', **{'from': None}), screen=None),
+            record(3, control='pencil'))}
+        code, out = self.run_job('pull')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.query("SELECT key, n FROM daily_events WHERE event = 'screen.view' ORDER BY key"),
+                         [('{"to":"canvas"}', 1), ('{"to":"settings"}', 1), ('{"to":null}', 1)])
+        self.assertEqual(self.query('SELECT details FROM events WHERE seq IN (0, 3) ORDER BY seq', 'events.sqlite3'),
+                         [('{"from":"home","to":"canvas"}',), ('{"control":"pencil"}',)], 'no other event gains a `to`')
 
     def test_a_record_with_no_player_counts_no_player(self):
         FakeR2.objects = {okey(B3): body(record(0, player=None, control='x'))}

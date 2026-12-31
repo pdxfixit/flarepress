@@ -582,6 +582,9 @@ def store(records, received, events_db, data_db, listed, counts):
     added = 0
     days = set()
     for r in records:
+        # A screen.view is counted by `to`. Isopix and Orbit send only `from`: the record's screen is already the new one.
+        if r['event'] == 'screen.view' and r['details'].get('to') is None and r['screen']:
+            r = dict(r, details=dict(r['details'], to=r['screen']))
         details = json.dumps(r['details'], sort_keys=True, separators=(',', ':'), ensure_ascii=False)
         cur = events_db.execute('INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                                 tuple(r[c] if c != 'details' else details for c in COLUMNS) + (received,))
