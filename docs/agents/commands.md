@@ -29,5 +29,7 @@
 - `just land [--wait] [<sha>…]` / `just land-continue <worktree>`: land commits on a repo's main, from that repo
   or a worktree of it ("Landing", below). Apps call `tools/land.sh` from their own `just land`.
 - `just test`: the tools' tests against a local server. Nothing reaches Cloudflare. GitHub
-  runs it on every branch push and pull request, on Linux and on macOS (`/bin/bash` 3.2, the
-  system `python3`), with shellcheck (`.github/workflows/test.yml`).
+  runs it with shellcheck (`.github/workflows/test.yml`): on Linux for a pull request, on Linux and
+  macOS (`/bin/bash` 3.2, the system `python3`) for `main` and before a release by hand. A branch with
+  no pull request is not tested there; `gh workflow run test.yml --ref <branch>` runs both systems, worth
+  it before you merge a change to a shell tool. Run `just test` and shellcheck here first, and push once.
