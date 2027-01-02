@@ -13,5 +13,7 @@ wire, and when the job failed it pushes one message to an ntfy topic. Usage is i
   null.
 - **The push**: title `<repo>: <workflow> failed`, the failed step and the commit, a link to the run. A cancel or a
   success pushes nothing. The topic is a secret: on a public ntfy server, whoever knows the name can read it.
+- **User-Agent**: every request sends `flarepress-ci/1`. Cloudflare can refuse Python's default one with a 403
+  (error 1010) before the Worker sees the record.
 - `tools/events_job.py` takes platform `ci` and form `runner`, so the telemetry runner stores these records like
   any app's. `tests/test_ci_report.py` covers it against a local stand-in.

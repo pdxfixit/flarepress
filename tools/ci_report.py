@@ -34,6 +34,7 @@ import uuid
 FORMAT = 'v1'
 TIMEOUT = 10
 TRIES = 3
+USER_AGENT = 'flarepress-ci/1'  # Cloudflare refuses urllib's own name (403, error 1010) before the Worker runs
 
 
 def warn(msg):
@@ -46,7 +47,7 @@ def http(method, url, body=None, headers=None, tries=1, sleep=time.sleep):
     for i in range(tries):
         if i:
             sleep(2 ** i)
-        req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+        req = urllib.request.Request(url, data=body, method=method, headers={'User-Agent': USER_AGENT, **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                 return r.status, r.read()
