@@ -109,6 +109,13 @@ class CiReportTest(unittest.TestCase):
         [get] = [p for m, p, h, b in Fake.seen if m == 'GET']
         self.assertEqual(get, '/api/repos/owner/app/actions/runs/99/attempts/2/jobs?per_page=100')
 
+    def test_every_request_names_itself(self):
+        # 2027-01-02: Cloudflare refused urllib's default "Python-urllib/3.x" (403, error 1010) before the Worker saw
+        # the record, so it was lost.
+        self.run_main()
+        self.assertEqual([(m, h.get('User-Agent')) for m, p, h, b in Fake.seen],
+                         [('GET', 'flarepress-ci/1'), ('POST', 'flarepress-ci/1'), ('POST', 'flarepress-ci/1')])
+
     def test_a_success_or_a_cancel_sends_the_record_and_pushes_nothing(self):
         for status in ('success', 'cancelled'):
             Fake.seen = []
